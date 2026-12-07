@@ -189,12 +189,16 @@ function installQuestions() {
 	read -n1 -r -p "Press any key to continue..."
 }
 
+function calcAdditionalParams() {
+	# Calculating the canonical addresses of subnets (.0 and :00)
+	WG_IPV4_NET=$(echo "${SERVER_WG_IPV4}" | cut -d"." -f1-3)".0/24"
+	WG_IPV6_NET=$(echo "${SERVER_WG_IPV6}" | sed 's/..$/00/')/120
+}
+
 function defaultPostRules() {
 	if pgrep firewalld >/dev/null; then
-		FIREWALLD_IPV4_ADDRESS=$(echo "${SERVER_WG_IPV4}" | cut -d"." -f1-3)".0"
-		FIREWALLD_IPV6_ADDRESS=$(echo "${SERVER_WG_IPV6}" | sed 's/:[^:]*$/:0/')
-		echo "PostUp = firewall-cmd --zone=public --add-interface=${SERVER_WG_NIC} && firewall-cmd --add-port ${SERVER_PORT}/udp && firewall-cmd --add-rich-rule='rule family=ipv4 source address=${FIREWALLD_IPV4_ADDRESS}/24 masquerade' && firewall-cmd --add-rich-rule='rule family=ipv6 source address=${FIREWALLD_IPV6_ADDRESS}/24 masquerade'
-PostDown = firewall-cmd --zone=public --add-interface=${SERVER_WG_NIC} && firewall-cmd --remove-port ${SERVER_PORT}/udp && firewall-cmd --remove-rich-rule='rule family=ipv4 source address=${FIREWALLD_IPV4_ADDRESS}/24 masquerade' && firewall-cmd --remove-rich-rule='rule family=ipv6 source address=${FIREWALLD_IPV6_ADDRESS}/24 masquerade'"
+		echo "PostUp = firewall-cmd --zone=public --add-interface=${SERVER_WG_NIC} && firewall-cmd --add-port ${SERVER_PORT}/udp && firewall-cmd --add-rich-rule='rule family=ipv4 source address=${WG_IPV4_NET} masquerade' && firewall-cmd --add-rich-rule='rule family=ipv6 source address=${WG_IPV6_NET} masquerade'
+PostDown = firewall-cmd --zone=public --add-interface=${SERVER_WG_NIC} && firewall-cmd --remove-port ${SERVER_PORT}/udp && firewall-cmd --remove-rich-rule='rule family=ipv4 source address=${WG_IPV4_NET} masquerade' && firewall-cmd --remove-rich-rule='rule family=ipv6 source address=${WG_IPV6_NET} masquerade'"
 	else
 		echo "PostUp = iptables -I INPUT -p udp --dport ${SERVER_PORT} -j ACCEPT
 PostUp = iptables -I FORWARD -i ${SERVER_PUB_NIC} -o ${SERVER_WG_NIC} -j ACCEPT
@@ -214,6 +218,7 @@ PostDown = ip6tables -t nat -D POSTROUTING -o ${SERVER_PUB_NIC} -j MASQUERADE"
 function installWireGuard() {
 	# Run setup questions first
 	installQuestions
+	calcAdditionalParams
 
 	# Install WireGuard tools and module
 	if [[ ${OS} == 'ubuntu' ]] || [[ ${OS} == 'debian' ]]; then
@@ -364,7 +369,7 @@ function newClient() {
 	done
 
 	for DOT_IP in {2..254}; do
-		DOT_EXISTS=$(grep -c "${SERVER_WG_IPV4::-1}${DOT_IP}" "/etc/wireguard/${SERVER_WG_NIC}.conf")
+		DOT_EXISTS=$(grep -c "${SERVER_WG_IPV4::-1}${DOT_IP}/32" "/etc/wireguard/${SERVER_WG_NIC}.conf")
 		if [[ ${DOT_EXISTS} == '0' ]]; then
 			break
 		fi
@@ -514,7 +519,7 @@ function addGateway() {
 	echo ""
 	
 	for DOT_IP in {2..254}; do
-		DOT_EXISTS=$(grep -c "${SERVER_WG_IPV4::-1}${DOT_IP}" "/etc/wireguard/${SERVER_WG_NIC}.conf")
+		DOT_EXISTS=$(grep -c "${SERVER_WG_IPV4::-1}${DOT_IP}/32" "/etc/wireguard/${SERVER_WG_NIC}.conf")
 		if [[ ${DOT_EXISTS} == '0' ]]; then
 			break
 		fi
@@ -559,27 +564,26 @@ function addGateway() {
 
 	HOME_DIR=$(getHomeDirForClient "-")
 
-	# Create client file and add the server as a peer
+	# Create gateway peer config file
 	echo "[Interface]
 PrivateKey = ${CLIENT_PRIV_KEY}
 Address = ${CLIENT_WG_IPV4}/24,${CLIENT_WG_IPV6}/120
-DNS = ${CLIENT_DNS_1},${CLIENT_DNS_2}
-PostUp = iptables -I FORWARD -i %i -j ACCEPT; iptables -I FORWARD -o %i -j ACCEPT; iptables -t nat -A POSTROUTING -o \$(ip route show default | awk '{print \$5; exit}') -j MASQUERADE
-PostDown = iptables -D FORWARD -i %i -j ACCEPT; iptables -D FORWARD -o %i -j ACCEPT; iptables -t nat -D POSTROUTING -o \$(ip route show default | awk '{print \$5; exit}') -j MASQUERADE
-PostUp = ip6tables -I FORWARD -i %i -j ACCEPT; ip6tables -I FORWARD -o %i -j ACCEPT; ip6tables -t nat -A POSTROUTING -o \$(ip route show default | awk '{print \$5; exit}') -j MASQUERADE
-PostDown = ip6tables -D FORWARD -i %i -j ACCEPT; ip6tables -D FORWARD -o %i -j ACCEPT; ip6tables -t nat -D POSTROUTING -o \$(ip route show default | awk '{print \$5; exit}') -j MASQUERADE
+PostUp = iptables -I FORWARD -i %i -j ACCEPT; iptables -I FORWARD -o %i -j ACCEPT; iptables -t nat -A POSTROUTING -o \$(ip -4 route show default | awk '{print \$5; exit}') -j MASQUERADE
+PostDown = iptables -D FORWARD -i %i -j ACCEPT; iptables -D FORWARD -o %i -j ACCEPT; iptables -t nat -D POSTROUTING -o \$(ip -4 route show default | awk '{print \$5; exit}') -j MASQUERADE
+PostUp = IF6=\$(ip -6 route show default | awk '{print \$5; exit}'); [ -n \"\$IF6\" ] && { ip6tables -I FORWARD -i %i -j ACCEPT; ip6tables -I FORWARD -o %i -j ACCEPT; ip6tables -t nat -A POSTROUTING -o \"\$IF6\" -j MASQUERADE; } || true
+PostDown = IF6=\$(ip -6 route show default | awk '{print \$5; exit}'); [ -n \"\$IF6\" ] && { ip6tables -D FORWARD -i %i -j ACCEPT; ip6tables -D FORWARD -o %i -j ACCEPT; ip6tables -t nat -D POSTROUTING -o \"\$IF6\" -j MASQUERADE; } || true
 
 [Peer]
 PublicKey = ${SERVER_PUB_KEY}
 PresharedKey = ${CLIENT_PRE_SHARED_KEY}
 Endpoint = ${ENDPOINT}
-AllowedIPs = ${SERVER_WG_IPV4}/24,${SERVER_WG_IPV6}/120
+AllowedIPs = ${WG_IPV4_NET},${WG_IPV6_NET}
 PersistentKeepalive = 25
 
-"'# IMPORTANT: Enable IP forwarding
-# printf "net.ipv4.ip_forward=1\nnet.ipv6.conf.all.forwarding=1\n" | sudo tee -a /etc/sysctl.conf && sudo sysctl -p' >"${HOME_DIR}/${SERVER_WG_NIC}-gateway-peer.conf"
+"'# IMPORTANT: Enable IP forwarding on the gateway peer:
+# printf "net.ipv4.ip_forward=1\nnet.ipv6.conf.all.forwarding=1\n" | sudo tee /etc/sysctl.d/99-wg-gw.conf && sudo sysctl --system' >"${HOME_DIR}/${SERVER_WG_NIC}-gateway-peer.conf"
 
-	# Add the client as a peer to the server
+	# Add the gateway as a peer to the server
 	echo -e "\n### Gateway
 [Peer]
 PublicKey = ${CLIENT_PUB_KEY}
@@ -597,7 +601,7 @@ PostUp = ip6tables -I FORWARD -i %i -j ACCEPT
 PostUp = ip rule add from ${CLIENT_WG_IPV4} lookup main priority 80
 PostUp = ip rule add fwmark 0x1 lookup main priority 85
 PostUp = ip rule add sport ${SERVER_PORT} lookup main priority 86
-PostUp = ip rule add from ${SERVER_WG_IPV4}/24 lookup 100 priority 100
+PostUp = ip rule add from ${WG_IPV4_NET} lookup 100 priority 100
 PostUp = ip rule add from all lookup 100 priority 105
 PostUp = ip route add default via ${CLIENT_WG_IPV4} dev %i table 100
 PostUp = iptables -t mangle -A PREROUTING -i ${SERVER_PUB_NIC} -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x1
@@ -607,7 +611,7 @@ PostUp = iptables -t nat -A POSTROUTING -o %i -j MASQUERADE
 PostUp = ip -6 rule add from ${CLIENT_WG_IPV6} lookup main priority 80
 PostUp = ip -6 rule add fwmark 0x1 lookup main priority 85
 PostUp = ip -6 rule add sport ${SERVER_PORT} lookup main priority 86
-PostUp = ip -6 rule add from ${SERVER_WG_IPV6}/120 lookup 100 priority 100
+PostUp = ip -6 rule add from ${WG_IPV6_NET} lookup 100 priority 100
 PostUp = ip -6 rule add from all lookup 100 priority 105
 PostUp = ip -6 route add default via ${CLIENT_WG_IPV6} dev %i table 100
 PostUp = ip6tables -t mangle -A PREROUTING -i ${SERVER_PUB_NIC} -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x1
@@ -620,9 +624,9 @@ PostDown = while ip6tables -D FORWARD -i %i -j ACCEPT 2>/dev/null; do :; done
 PostDown = while ip rule del from ${CLIENT_WG_IPV4} lookup main priority 80 2>/dev/null; do :; done
 PostDown = while ip rule del fwmark 0x1 lookup main priority 85 2>/dev/null; do :; done
 PostDown = while ip rule del sport ${SERVER_PORT} lookup main priority 86 2>/dev/null; do :; done
-PostDown = while ip rule del from ${SERVER_WG_IPV4}/24 lookup 100 priority 100 2>/dev/null; do :; done
+PostDown = while ip rule del from ${WG_IPV4_NET} lookup 100 priority 100 2>/dev/null; do :; done
 PostDown = while ip rule del from all lookup 100 priority 105 2>/dev/null; do :; done
-PostDown = ip route flush table 100
+PostDown = ip route flush table 100 || true
 PostDown = while iptables -t mangle -D PREROUTING -i ${SERVER_PUB_NIC} -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x1 2>/dev/null; do :; done
 PostDown = while iptables -t mangle -D OUTPUT -j CONNMARK --restore-mark 2>/dev/null; do :; done
 PostDown = while iptables -t mangle -D PREROUTING -j CONNMARK --restore-mark 2>/dev/null; do :; done
@@ -630,9 +634,9 @@ PostDown = while iptables -t nat -D POSTROUTING -o %i -j MASQUERADE 2>/dev/null;
 PostDown = while ip -6 rule del from ${CLIENT_WG_IPV6} lookup main priority 80 2>/dev/null; do :; done
 PostDown = while ip -6 rule del fwmark 0x1 lookup main priority 85 2>/dev/null; do :; done
 PostDown = while ip -6 rule del sport ${SERVER_PORT} lookup main priority 86 2>/dev/null; do :; done
-PostDown = while ip -6 rule del from ${SERVER_WG_IPV6}/120 lookup 100 priority 100 2>/dev/null; do :; done
+PostDown = while ip -6 rule del from ${WG_IPV6_NET} lookup 100 priority 100 2>/dev/null; do :; done
 PostDown = while ip -6 rule del from all lookup 100 priority 105 2>/dev/null; do :; done
-PostDown = ip -6 route flush table 100
+PostDown = ip -6 route flush table 100 || true
 PostDown = while ip6tables -t mangle -D PREROUTING -i ${SERVER_PUB_NIC} -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x1 2>/dev/null; do :; done
 PostDown = while ip6tables -t mangle -D OUTPUT -j CONNMARK --restore-mark 2>/dev/null; do :; done
 PostDown = while ip6tables -t mangle -D PREROUTING -j CONNMARK --restore-mark 2>/dev/null; do :; done
@@ -777,6 +781,7 @@ initialCheck
 # Check if WireGuard is already installed and load params
 if [[ -e /etc/wireguard/params ]]; then
 	source /etc/wireguard/params
+	calcAdditionalParams
 	manageMenu
 else
 	installWireGuard
