@@ -1,7 +1,8 @@
 #!/bin/bash
 
-# Based on Secure WireGuard server installer
-# https://github.com/angristan/wireguard-install
+# Secure WireGuard server installer
+# https://github.com/mustaddon/hiddenwg-linux-compat
+# Based on https://github.com/angristan/wireguard-install
 
 RED='\033[0;31m'
 ORANGE='\033[0;33m'
@@ -125,7 +126,7 @@ function initialCheck() {
 
 function installQuestions() {
 	echo "Welcome to the WireGuard installer!"
-	echo "The git repository is available at: https://github.com/angristan/wireguard-install"
+	echo "The git repository is available at: https://github.com/mustaddon/hiddenwg-linux-compat"
 	echo ""
 	echo "I need to ask you a few questions before starting the setup."
 	echo "You can keep the default options and just press enter if you are ok with them."
@@ -168,7 +169,7 @@ function installQuestions() {
 		read -rp "First DNS resolver to use for the clients: " -e -i 1.1.1.1 CLIENT_DNS_1
 	done
 	until [[ ${CLIENT_DNS_2} =~ ^((25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$ ]]; do
-		read -rp "Second DNS resolver to use for the clients (optional): " -e -i 1.0.0.1 CLIENT_DNS_2
+		read -rp "Second DNS resolver to use for the clients (optional): " -e -i 8.8.8.8 CLIENT_DNS_2
 		if [[ ${CLIENT_DNS_2} == "" ]]; then
 			CLIENT_DNS_2="${CLIENT_DNS_1}"
 		fi
@@ -188,6 +189,28 @@ function installQuestions() {
 	read -n1 -r -p "Press any key to continue..."
 }
 
+function defaultPostRules() {
+	if pgrep firewalld >/dev/null; then
+		FIREWALLD_IPV4_ADDRESS=$(echo "${SERVER_WG_IPV4}" | cut -d"." -f1-3)".0"
+		FIREWALLD_IPV6_ADDRESS=$(echo "${SERVER_WG_IPV6}" | sed 's/:[^:]*$/:0/')
+		echo "PostUp = firewall-cmd --zone=public --add-interface=${SERVER_WG_NIC} && firewall-cmd --add-port ${SERVER_PORT}/udp && firewall-cmd --add-rich-rule='rule family=ipv4 source address=${FIREWALLD_IPV4_ADDRESS}/24 masquerade' && firewall-cmd --add-rich-rule='rule family=ipv6 source address=${FIREWALLD_IPV6_ADDRESS}/24 masquerade'
+PostDown = firewall-cmd --zone=public --add-interface=${SERVER_WG_NIC} && firewall-cmd --remove-port ${SERVER_PORT}/udp && firewall-cmd --remove-rich-rule='rule family=ipv4 source address=${FIREWALLD_IPV4_ADDRESS}/24 masquerade' && firewall-cmd --remove-rich-rule='rule family=ipv6 source address=${FIREWALLD_IPV6_ADDRESS}/24 masquerade'"
+	else
+		echo "PostUp = iptables -I INPUT -p udp --dport ${SERVER_PORT} -j ACCEPT
+PostUp = iptables -I FORWARD -i ${SERVER_PUB_NIC} -o ${SERVER_WG_NIC} -j ACCEPT
+PostUp = iptables -I FORWARD -i ${SERVER_WG_NIC} -j ACCEPT
+PostUp = iptables -t nat -A POSTROUTING -o ${SERVER_PUB_NIC} -j MASQUERADE
+PostUp = ip6tables -I FORWARD -i ${SERVER_WG_NIC} -j ACCEPT
+PostUp = ip6tables -t nat -A POSTROUTING -o ${SERVER_PUB_NIC} -j MASQUERADE
+PostDown = iptables -D INPUT -p udp --dport ${SERVER_PORT} -j ACCEPT
+PostDown = iptables -D FORWARD -i ${SERVER_PUB_NIC} -o ${SERVER_WG_NIC} -j ACCEPT
+PostDown = iptables -D FORWARD -i ${SERVER_WG_NIC} -j ACCEPT
+PostDown = iptables -t nat -D POSTROUTING -o ${SERVER_PUB_NIC} -j MASQUERADE
+PostDown = ip6tables -D FORWARD -i ${SERVER_WG_NIC} -j ACCEPT
+PostDown = ip6tables -t nat -D POSTROUTING -o ${SERVER_PUB_NIC} -j MASQUERADE"
+	fi
+}
+
 function installWireGuard() {
 	# Run setup questions first
 	installQuestions
@@ -195,7 +218,7 @@ function installWireGuard() {
 	# Install WireGuard tools and module
 	if [[ ${OS} == 'ubuntu' ]] || [[ ${OS} == 'debian' ]]; then
 		apt-get update
-		installPackages apt-get install -y wireguard iptables resolvconf qrencode
+		installPackages apt-get install -y wireguard-tools iptables resolvconf qrencode
 	elif [[ ${OS} == 'fedora' ]]; then
 		if [[ ${VERSION_ID} -lt 32 ]]; then
 			installPackages dnf install -y dnf-plugins-core
@@ -257,29 +280,14 @@ Address = ${SERVER_WG_IPV4}/24,${SERVER_WG_IPV6}/120
 ListenPort = ${SERVER_PORT}
 PrivateKey = ${SERVER_PRIV_KEY}" >"/etc/wireguard/${SERVER_WG_NIC}.conf"
 
-	if pgrep firewalld; then
-		FIREWALLD_IPV4_ADDRESS=$(echo "${SERVER_WG_IPV4}" | cut -d"." -f1-3)".0"
-		FIREWALLD_IPV6_ADDRESS=$(echo "${SERVER_WG_IPV6}" | sed 's/:[^:]*$/:0/')
-		echo "PostUp = firewall-cmd --zone=public --add-interface=${SERVER_WG_NIC} && firewall-cmd --add-port ${SERVER_PORT}/udp && firewall-cmd --add-rich-rule='rule family=ipv4 source address=${FIREWALLD_IPV4_ADDRESS}/24 masquerade' && firewall-cmd --add-rich-rule='rule family=ipv6 source address=${FIREWALLD_IPV6_ADDRESS}/24 masquerade'
-PostDown = firewall-cmd --zone=public --add-interface=${SERVER_WG_NIC} && firewall-cmd --remove-port ${SERVER_PORT}/udp && firewall-cmd --remove-rich-rule='rule family=ipv4 source address=${FIREWALLD_IPV4_ADDRESS}/24 masquerade' && firewall-cmd --remove-rich-rule='rule family=ipv6 source address=${FIREWALLD_IPV6_ADDRESS}/24 masquerade'" >>"/etc/wireguard/${SERVER_WG_NIC}.conf"
-	else
-		echo "PostUp = iptables -I INPUT -p udp --dport ${SERVER_PORT} -j ACCEPT
-PostUp = iptables -I FORWARD -i ${SERVER_PUB_NIC} -o ${SERVER_WG_NIC} -j ACCEPT
-PostUp = iptables -I FORWARD -i ${SERVER_WG_NIC} -j ACCEPT
-PostUp = iptables -t nat -A POSTROUTING -o ${SERVER_PUB_NIC} -j MASQUERADE
-PostUp = ip6tables -I FORWARD -i ${SERVER_WG_NIC} -j ACCEPT
-PostUp = ip6tables -t nat -A POSTROUTING -o ${SERVER_PUB_NIC} -j MASQUERADE
-PostDown = iptables -D INPUT -p udp --dport ${SERVER_PORT} -j ACCEPT
-PostDown = iptables -D FORWARD -i ${SERVER_PUB_NIC} -o ${SERVER_WG_NIC} -j ACCEPT
-PostDown = iptables -D FORWARD -i ${SERVER_WG_NIC} -j ACCEPT
-PostDown = iptables -t nat -D POSTROUTING -o ${SERVER_PUB_NIC} -j MASQUERADE
-PostDown = ip6tables -D FORWARD -i ${SERVER_WG_NIC} -j ACCEPT
-PostDown = ip6tables -t nat -D POSTROUTING -o ${SERVER_PUB_NIC} -j MASQUERADE" >>"/etc/wireguard/${SERVER_WG_NIC}.conf"
-	fi
+	defaultPostRules >>"/etc/wireguard/${SERVER_WG_NIC}.conf"
 
 	# Enable routing on the server
 	echo "net.ipv4.ip_forward = 1
-net.ipv6.conf.all.forwarding = 1" >/etc/sysctl.d/wg.conf
+net.ipv6.conf.all.forwarding = 1
+net.ipv4.conf.all.rp_filter=2
+net.ipv4.conf.default.rp_filter=2
+net.ipv4.conf.${SERVER_PUB_NIC}.rp_filter=2" >/etc/sysctl.d/wg.conf
 
 	if [[ ${OS} == 'fedora' ]]; then
 		chmod -v 700 /etc/wireguard
@@ -418,7 +426,7 @@ AllowedIPs = ${ALLOWED_IPS}" >"${HOME_DIR}/${SERVER_WG_NIC}-client-${CLIENT_NAME
 [Peer]
 PublicKey = ${CLIENT_PUB_KEY}
 PresharedKey = ${CLIENT_PRE_SHARED_KEY}
-AllowedIPs = ${CLIENT_WG_IPV4}/32,${CLIENT_WG_IPV6}/128" >>"/etc/wireguard/${SERVER_WG_NIC}.conf"
+AllowedIPs = ${CLIENT_WG_IPV4}/32,${CLIENT_WG_IPV6}/128\n" >>"/etc/wireguard/${SERVER_WG_NIC}.conf"
 
 	wg syncconf "${SERVER_WG_NIC}" <(wg-quick strip "${SERVER_WG_NIC}")
 
@@ -476,11 +484,211 @@ function revokeClient() {
 	wg syncconf "${SERVER_WG_NIC}" <(wg-quick strip "${SERVER_WG_NIC}")
 }
 
+function wgStop() {
+	if [[ ${OS} == 'alpine' ]]; then
+		rc-service "wg-quick.${SERVER_WG_NIC}" stop
+	else
+		systemctl stop "wg-quick@${SERVER_WG_NIC}"
+	fi
+}
+
+function wgStart() {
+	if [[ ${OS} == 'alpine' ]]; then
+		rc-service "wg-quick.${SERVER_WG_NIC}" start
+	else
+		systemctl start "wg-quick@${SERVER_WG_NIC}" || systemctl status "wg-quick@${SERVER_WG_NIC}" --no-pager
+	fi
+}
+
+function addGateway() {
+	# If SERVER_PUB_IP is IPv6, add brackets if missing
+	if [[ ${SERVER_PUB_IP} =~ .*:.* ]]; then
+		if [[ ${SERVER_PUB_IP} != *"["* ]] || [[ ${SERVER_PUB_IP} != *"]"* ]]; then
+			SERVER_PUB_IP="[${SERVER_PUB_IP}]"
+		fi
+	fi
+	ENDPOINT="${SERVER_PUB_IP}:${SERVER_PORT}"
+
+	echo ""
+	echo "Gateway peer configuration"
+	echo ""
+	
+	for DOT_IP in {2..254}; do
+		DOT_EXISTS=$(grep -c "${SERVER_WG_IPV4::-1}${DOT_IP}" "/etc/wireguard/${SERVER_WG_NIC}.conf")
+		if [[ ${DOT_EXISTS} == '0' ]]; then
+			break
+		fi
+	done
+
+	if [[ ${DOT_EXISTS} == '1' ]]; then
+		echo ""
+		echo "The subnet configured supports only 253 clients."
+		exit 1
+	fi
+
+	BASE_IP="${SERVER_WG_IPV4::-1}"
+	until [[ ${IPV4_EXISTS} == '0' ]]; do
+		read -rp "Client WireGuard IPv4: ${BASE_IP}" -e -i "${DOT_IP}" DOT_IP
+		CLIENT_WG_IPV4="${BASE_IP}${DOT_IP}"
+		IPV4_EXISTS=$(grep -c "$CLIENT_WG_IPV4/32" "/etc/wireguard/${SERVER_WG_NIC}.conf")
+
+		if [[ ${IPV4_EXISTS} != 0 ]]; then
+			echo ""
+			echo -e "${ORANGE}A client with the specified IPv4 was already created, please choose another IPv4.${NC}"
+			echo ""
+		fi
+	done
+
+	BASE_IP="${SERVER_WG_IPV6::-2}"
+	until [[ ${IPV6_EXISTS} == '0' ]]; do
+		read -rp "Client WireGuard IPv6: ${BASE_IP}" -e -i "$(printf "%02x" $DOT_IP)" DOT_IP
+		CLIENT_WG_IPV6="${BASE_IP}${DOT_IP}"
+		IPV6_EXISTS=$(grep -c "${CLIENT_WG_IPV6}/128" "/etc/wireguard/${SERVER_WG_NIC}.conf")
+
+		if [[ ${IPV6_EXISTS} != 0 ]]; then
+			echo ""
+			echo -e "${ORANGE}A client with the specified IPv6 was already created, please choose another IPv6.${NC}"
+			echo ""
+		fi
+	done
+
+	# Generate key pair for the client
+	CLIENT_PRIV_KEY=$(wg genkey)
+	CLIENT_PUB_KEY=$(echo "${CLIENT_PRIV_KEY}" | wg pubkey)
+	CLIENT_PRE_SHARED_KEY=$(wg genpsk)
+
+	HOME_DIR=$(getHomeDirForClient "-")
+
+	# Create client file and add the server as a peer
+	echo "[Interface]
+PrivateKey = ${CLIENT_PRIV_KEY}
+Address = ${CLIENT_WG_IPV4}/24,${CLIENT_WG_IPV6}/120
+DNS = ${CLIENT_DNS_1},${CLIENT_DNS_2}
+PostUp = iptables -I FORWARD -i %i -j ACCEPT; iptables -I FORWARD -o %i -j ACCEPT; iptables -t nat -A POSTROUTING -o \$(ip route show default | awk '{print \$5; exit}') -j MASQUERADE
+PostDown = iptables -D FORWARD -i %i -j ACCEPT; iptables -D FORWARD -o %i -j ACCEPT; iptables -t nat -D POSTROUTING -o \$(ip route show default | awk '{print \$5; exit}') -j MASQUERADE
+PostUp = ip6tables -I FORWARD -i %i -j ACCEPT; ip6tables -I FORWARD -o %i -j ACCEPT; ip6tables -t nat -A POSTROUTING -o \$(ip route show default | awk '{print \$5; exit}') -j MASQUERADE
+PostDown = ip6tables -D FORWARD -i %i -j ACCEPT; ip6tables -D FORWARD -o %i -j ACCEPT; ip6tables -t nat -D POSTROUTING -o \$(ip route show default | awk '{print \$5; exit}') -j MASQUERADE
+
+[Peer]
+PublicKey = ${SERVER_PUB_KEY}
+PresharedKey = ${CLIENT_PRE_SHARED_KEY}
+Endpoint = ${ENDPOINT}
+AllowedIPs = ${SERVER_WG_IPV4}/24,${SERVER_WG_IPV6}/120
+PersistentKeepalive = 25
+
+"'# IMPORTANT: Enable IP forwarding
+# printf "net.ipv4.ip_forward=1\nnet.ipv6.conf.all.forwarding=1\n" | sudo tee -a /etc/sysctl.conf && sudo sysctl -p' >"${HOME_DIR}/${SERVER_WG_NIC}-gateway-peer.conf"
+
+	# Add the client as a peer to the server
+	echo -e "\n### Gateway
+[Peer]
+PublicKey = ${CLIENT_PUB_KEY}
+PresharedKey = ${CLIENT_PRE_SHARED_KEY}
+AllowedIPs = ${CLIENT_WG_IPV4}/32,${CLIENT_WG_IPV6}/128,0.0.0.0/0,::/0\n" >>"/etc/wireguard/${SERVER_WG_NIC}.conf"
+
+	wgStop
+
+	sed -i -E '/^(PostUp|PostDown|Table)\s*=/d' "/etc/wireguard/${SERVER_WG_NIC}.conf"
+
+	RULES="Table = off
+PostUp = iptables -I INPUT -p udp --dport ${SERVER_PORT} -j ACCEPT
+PostUp = iptables -I FORWARD -i %i -j ACCEPT
+PostUp = ip6tables -I FORWARD -i %i -j ACCEPT
+PostUp = ip rule add from ${CLIENT_WG_IPV4} lookup main priority 80
+PostUp = ip rule add fwmark 0x1 lookup main priority 85
+PostUp = ip rule add sport ${SERVER_PORT} lookup main priority 86
+PostUp = ip rule add from ${SERVER_WG_IPV4}/24 lookup 100 priority 100
+PostUp = ip rule add from all lookup 100 priority 105
+PostUp = ip route add default via ${CLIENT_WG_IPV4} dev %i table 100
+PostUp = iptables -t mangle -A PREROUTING -i ${SERVER_PUB_NIC} -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x1
+PostUp = iptables -t mangle -A OUTPUT -j CONNMARK --restore-mark
+PostUp = iptables -t mangle -A PREROUTING -j CONNMARK --restore-mark
+PostUp = iptables -t nat -A POSTROUTING -o %i -j MASQUERADE
+PostUp = ip -6 rule add from ${CLIENT_WG_IPV6} lookup main priority 80
+PostUp = ip -6 rule add fwmark 0x1 lookup main priority 85
+PostUp = ip -6 rule add sport ${SERVER_PORT} lookup main priority 86
+PostUp = ip -6 rule add from ${SERVER_WG_IPV6}/120 lookup 100 priority 100
+PostUp = ip -6 rule add from all lookup 100 priority 105
+PostUp = ip -6 route add default via ${CLIENT_WG_IPV6} dev %i table 100
+PostUp = ip6tables -t mangle -A PREROUTING -i ${SERVER_PUB_NIC} -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x1
+PostUp = ip6tables -t mangle -A OUTPUT -j CONNMARK --restore-mark
+PostUp = ip6tables -t mangle -A PREROUTING -j CONNMARK --restore-mark
+PostUp = ip6tables -t nat -A POSTROUTING -o %i -j MASQUERADE
+PostDown = while iptables -D INPUT -p udp --dport ${SERVER_PORT} -j ACCEPT 2>/dev/null; do :; done
+PostDown = while iptables -D FORWARD -i %i -j ACCEPT 2>/dev/null; do :; done
+PostDown = while ip6tables -D FORWARD -i %i -j ACCEPT 2>/dev/null; do :; done
+PostDown = while ip rule del from ${CLIENT_WG_IPV4} lookup main priority 80 2>/dev/null; do :; done
+PostDown = while ip rule del fwmark 0x1 lookup main priority 85 2>/dev/null; do :; done
+PostDown = while ip rule del sport ${SERVER_PORT} lookup main priority 86 2>/dev/null; do :; done
+PostDown = while ip rule del from ${SERVER_WG_IPV4}/24 lookup 100 priority 100 2>/dev/null; do :; done
+PostDown = while ip rule del from all lookup 100 priority 105 2>/dev/null; do :; done
+PostDown = ip route flush table 100
+PostDown = while iptables -t mangle -D PREROUTING -i ${SERVER_PUB_NIC} -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x1 2>/dev/null; do :; done
+PostDown = while iptables -t mangle -D OUTPUT -j CONNMARK --restore-mark 2>/dev/null; do :; done
+PostDown = while iptables -t mangle -D PREROUTING -j CONNMARK --restore-mark 2>/dev/null; do :; done
+PostDown = while iptables -t nat -D POSTROUTING -o %i -j MASQUERADE 2>/dev/null; do :; done
+PostDown = while ip -6 rule del from ${CLIENT_WG_IPV6} lookup main priority 80 2>/dev/null; do :; done
+PostDown = while ip -6 rule del fwmark 0x1 lookup main priority 85 2>/dev/null; do :; done
+PostDown = while ip -6 rule del sport ${SERVER_PORT} lookup main priority 86 2>/dev/null; do :; done
+PostDown = while ip -6 rule del from ${SERVER_WG_IPV6}/120 lookup 100 priority 100 2>/dev/null; do :; done
+PostDown = while ip -6 rule del from all lookup 100 priority 105 2>/dev/null; do :; done
+PostDown = ip -6 route flush table 100
+PostDown = while ip6tables -t mangle -D PREROUTING -i ${SERVER_PUB_NIC} -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x1 2>/dev/null; do :; done
+PostDown = while ip6tables -t mangle -D OUTPUT -j CONNMARK --restore-mark 2>/dev/null; do :; done
+PostDown = while ip6tables -t mangle -D PREROUTING -j CONNMARK --restore-mark 2>/dev/null; do :; done
+PostDown = while ip6tables -t nat -D POSTROUTING -o %i -j MASQUERADE 2>/dev/null; do :; done"
+
+	UPDATED_CONF=$(RULES="$RULES" awk '
+!inserted && (/^### (Client|Gateway)/ || /^\[Peer\]/) {
+    print ENVIRON["RULES"] "\n"
+    inserted = 1
+}
+{ print }
+END {
+    if (!inserted) print ENVIRON["RULES"]
+}
+' "/etc/wireguard/${SERVER_WG_NIC}.conf") && printf '%s\n' "$UPDATED_CONF" > "/etc/wireguard/${SERVER_WG_NIC}.conf"
+
+	wgStart
+
+	echo -e "${GREEN}Your gateway peer config file is in ${HOME_DIR}/${SERVER_WG_NIC}-gateway-peer.conf${NC}"
+}
+
+function revokeGateway() {
+	echo ""
+	read -rp "Do you really want to remove gateway peer? [y/n]: " -e REMOVE
+	if [[ ${REMOVE,,} != 'y' ]]; then
+		exit 0
+	fi
+	
+	wgStop
+
+	sed -i "/^### Gateway\$/,/^$/d" "/etc/wireguard/${SERVER_WG_NIC}.conf"
+	sed -i -E '/^(PostUp|PostDown|Table)\s*=/d' "/etc/wireguard/${SERVER_WG_NIC}.conf"
+	
+	UPDATED_CONF=$(RULES="$(defaultPostRules)" awk '
+!inserted && (/^### (Client|Gateway)/ || /^\[Peer\]/) {
+    print ENVIRON["RULES"] "\n"
+    inserted = 1
+}
+{ print }
+END {
+    if (!inserted) print ENVIRON["RULES"]
+}
+' "/etc/wireguard/${SERVER_WG_NIC}.conf") && printf '%s\n' "$UPDATED_CONF" > "/etc/wireguard/${SERVER_WG_NIC}.conf"
+
+	wgStart
+
+	# remove generated file
+	HOME_DIR=$(getHomeDirForClient "-")
+	rm -f "${HOME_DIR}/${SERVER_WG_NIC}-gateway-peer.conf"
+}
+
 function uninstallWg() {
 	echo ""
-	echo -e "\n${RED}WARNING: This will uninstall WireGuard and remove all the configuration files!${NC}"
+	echo -e "\n${RED}WARNING: This will remove WireGuard configuration files!${NC}"
 	echo -e "${ORANGE}Please backup the /etc/wireguard directory if you want to keep your configuration files.\n${NC}"
-	read -rp "Do you really want to remove WireGuard? [y/n]: " -e REMOVE
+	read -rp "Do you really want to remove? [y/n]: " -e REMOVE
 	REMOVE=${REMOVE:-n}
 	if [[ $REMOVE == 'y' ]]; then
 		checkOS
@@ -495,30 +703,8 @@ function uninstallWg() {
 			systemctl disable "wg-quick@${SERVER_WG_NIC}"
 		fi
 
-		if [[ ${OS} == 'ubuntu' ]] || [[ ${OS} == 'debian' ]]; then
-			apt-get remove -y wireguard wireguard-tools qrencode
-		elif [[ ${OS} == 'fedora' ]]; then
-			dnf remove -y --noautoremove wireguard-tools qrencode
-			if [[ ${VERSION_ID} -lt 32 ]]; then
-				dnf remove -y --noautoremove wireguard-dkms
-				dnf copr disable -y jdoss/wireguard
-			fi
-		elif [[ ${OS} == 'centos' ]] || [[ ${OS} == 'almalinux' ]] || [[ ${OS} == 'rocky' ]]; then
-			yum remove -y --noautoremove wireguard-tools
-			if [[ ${VERSION_ID} == 8* ]]; then
-				yum remove --noautoremove kmod-wireguard qrencode
-			fi
-		elif [[ ${OS} == 'oracle' ]]; then
-			yum remove --noautoremove wireguard-tools qrencode
-		elif [[ ${OS} == 'arch' ]]; then
-			pacman -Rs --noconfirm wireguard-tools iptables qrencode
-		elif [[ ${OS} == 'alpine' ]]; then
-			(cd qrencode-4.1.1 || exit && make uninstall)
-			rm -rf qrencode-* || exit
-			apk del wireguard-tools wireguard-tools-openrc libqrencode libqrencode-tools
-		fi
-
-		rm -rf /etc/wireguard
+		rm -f /etc/wireguard/params
+		rm -f "/etc/wireguard/${SERVER_WG_NIC}.conf"
 		rm -f /etc/sysctl.d/wg.conf
 
 		if [[ ${OS} == 'alpine' ]]; then
@@ -546,19 +732,22 @@ function uninstallWg() {
 }
 
 function manageMenu() {
-	echo "Welcome to WireGuard-install!"
-	echo "The git repository is available at: https://github.com/angristan/wireguard-install"
+	GW_EXISTS=$(grep -c -E "^### Gateway\$" "/etc/wireguard/${SERVER_WG_NIC}.conf")
+	echo "Welcome to WireGuard server manager!"
+	echo "The git repository is available at: https://github.com/mustaddon/hiddenwg-linux-compat"
 	echo ""
-	echo "It looks like WireGuard is already installed."
+	echo "Interface: ${SERVER_WG_NIC}"
+	echo "Endpoint: ${SERVER_PUB_IP}:${SERVER_PORT}"
 	echo ""
 	echo "What do you want to do?"
 	echo "   1) Add a new user"
 	echo "   2) List all users"
 	echo "   3) Revoke existing user"
-	echo "   4) Uninstall WireGuard"
-	echo "   5) Exit"
-	until [[ ${MENU_OPTION} =~ ^[1-5]$ ]]; do
-		read -rp "Select an option [1-5]: " MENU_OPTION
+	echo "   4) $( ((GW_EXISTS)) && echo "Revoke gateway peer (restore direct server routing)" || echo "Add gateway peer (route all server traffic through it)" )"
+	echo "   5) Remove '${SERVER_WG_NIC}' interface"
+	echo "   6) Exit"
+	until [[ ${MENU_OPTION} =~ ^[1-6]$ ]]; do
+		read -rp "Select an option [1-6]: " MENU_OPTION
 	done
 	case "${MENU_OPTION}" in
 	1)
@@ -571,9 +760,12 @@ function manageMenu() {
 		revokeClient
 		;;
 	4)
-		uninstallWg
+		[[ ${GW_EXISTS} != 0 ]] && revokeGateway || addGateway
 		;;
 	5)
+		uninstallWg
+		;;
+	6)
 		exit 0
 		;;
 	esac

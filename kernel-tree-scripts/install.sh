@@ -209,7 +209,7 @@ if [ -f "$MOD_BAK" ]; then
     esac
 fi
 
-BRANCH="master"
+BRANCH="${1:-master}"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 
