@@ -124,6 +124,19 @@ function initialCheck() {
 	checkVirt
 }
 
+function getIpv4ForDotIp() {
+	local DOT=$1
+	echo "${SERVER_WG_IPV4%.*}.${DOT}"
+}
+
+function getIpv6ForDotIp() {
+	local DOT=$1
+	local last="${SERVER_WG_IPV6##*:}"
+	local prefix="${SERVER_WG_IPV6%:*}"
+	local host=$(( (16#${last} / 256) * 256 + DOT ))
+	printf "%s:%x" "$prefix" "$host"
+}
+
 function installQuestions() {
 	echo "Welcome to the WireGuard installer!"
 	echo "The git repository is available at: https://github.com/mustaddon/hiddenwg-linux-compat"
@@ -154,7 +167,7 @@ function installQuestions() {
 		read -rp "Server WireGuard IPv4: " -e -i "192.168.$(shuf -i 104-254 -n 1).1" SERVER_WG_IPV4
 	done
 
-	until [[ ${SERVER_WG_IPV6} =~ ^([0-9a-fA-F]{0,4}:){1,7}[0-9a-fA-F]{2,4}$ ]]; do
+	until [[ ${SERVER_WG_IPV6} =~ ^([0-9a-fA-F]{0,4}:){1,7}[0-9a-fA-F]{1,4}$ ]]; do
 		read -rp "Server WireGuard IPv6: " -e -i "$(echo "${SERVER_WG_IPV4}" | awk -F. '{printf "64:ff9b::%02x%02x:%02x%02x", $1, $2, $3, $4}')" SERVER_WG_IPV6
 	done
 
@@ -190,9 +203,8 @@ function installQuestions() {
 }
 
 function calcAdditionalParams() {
-	# Calculating the canonical addresses of subnets (.0 and :00)
-	WG_IPV4_NET=$(echo "${SERVER_WG_IPV4}" | cut -d"." -f1-3)".0/24"
-	WG_IPV6_NET=$(echo "${SERVER_WG_IPV6}" | sed 's/..$/00/')/120
+	WG_IPV4_NET="$(getIpv4ForDotIp "0")/24"
+	WG_IPV6_NET="$(getIpv6ForDotIp "0")/120"
 }
 
 function defaultPostRules() {
@@ -256,6 +268,15 @@ function installWireGuard() {
 		echo -e "${RED}WireGuard installation failed. The 'wg' command was not found.${NC}"
 		echo "Please check the installation output above for errors."
 		exit 1
+	fi
+
+	# Fix AppArmor restrictions on Ubuntu (24.10 / 26.04+) for privileged ports (< 1024) and custom PostUp rules
+	if [[ ${OS} == 'ubuntu' || ${OS} == 'debian' ]] && [[ -f /etc/apparmor.d/wg-quick ]]; then
+		if [[ ${SERVER_PORT} -lt 1024 ]] && [[ -d /etc/apparmor.d/force-complain ]]; then
+			mkdir -p /etc/apparmor.d/force-complain
+			ln -sf /etc/apparmor.d/wg-quick /etc/apparmor.d/force-complain/wg-quick
+			apparmor_parser -r -C /etc/apparmor.d/wg-quick 2>/dev/null || true
+		fi
 	fi
 
 	# Make sure the directory exists (this does not seem the be the case on fedora)
@@ -369,7 +390,7 @@ function newClient() {
 	done
 
 	for DOT_IP in {2..254}; do
-		DOT_EXISTS=$(grep -c "${SERVER_WG_IPV4::-1}${DOT_IP}/32" "/etc/wireguard/${SERVER_WG_NIC}.conf")
+		DOT_EXISTS=$(grep -c "$(getIpv4ForDotIp "${DOT_IP}")/32" "/etc/wireguard/${SERVER_WG_NIC}.conf")
 		if [[ ${DOT_EXISTS} == '0' ]]; then
 			break
 		fi
@@ -381,10 +402,9 @@ function newClient() {
 		exit 1
 	fi
 
-	BASE_IP="${SERVER_WG_IPV4::-1}"
+	DEFAULT_IPV4="$(getIpv4ForDotIp "${DOT_IP}")"
 	until [[ ${IPV4_EXISTS} == '0' ]]; do
-		read -rp "Client WireGuard IPv4: ${BASE_IP}" -e -i "${DOT_IP}" DOT_IP
-		CLIENT_WG_IPV4="${BASE_IP}${DOT_IP}"
+		read -rp "Client WireGuard IPv4: " -e -i "${DEFAULT_IPV4}" CLIENT_WG_IPV4
 		IPV4_EXISTS=$(grep -c "$CLIENT_WG_IPV4/32" "/etc/wireguard/${SERVER_WG_NIC}.conf")
 
 		if [[ ${IPV4_EXISTS} != 0 ]]; then
@@ -394,10 +414,9 @@ function newClient() {
 		fi
 	done
 
-	BASE_IP="${SERVER_WG_IPV6::-2}"
+	DEFAULT_IPV6=$(getIpv6ForDotIp "${DOT_IP}")
 	until [[ ${IPV6_EXISTS} == '0' ]]; do
-		read -rp "Client WireGuard IPv6: ${BASE_IP}" -e -i "$(printf "%02x" $DOT_IP)" DOT_IP
-		CLIENT_WG_IPV6="${BASE_IP}${DOT_IP}"
+		read -rp "Client WireGuard IPv6: " -e -i "${DEFAULT_IPV6}" CLIENT_WG_IPV6
 		IPV6_EXISTS=$(grep -c "${CLIENT_WG_IPV6}/128" "/etc/wireguard/${SERVER_WG_NIC}.conf")
 
 		if [[ ${IPV6_EXISTS} != 0 ]]; then
@@ -505,6 +524,8 @@ function wgStart() {
 	fi
 }
 
+CONF_RULES_RE='/^(PostUp|PostDown|Table|FwMark)\s*=/d'
+
 function addGateway() {
 	# If SERVER_PUB_IP is IPv6, add brackets if missing
 	if [[ ${SERVER_PUB_IP} =~ .*:.* ]]; then
@@ -519,7 +540,7 @@ function addGateway() {
 	echo ""
 	
 	for DOT_IP in {2..254}; do
-		DOT_EXISTS=$(grep -c "${SERVER_WG_IPV4::-1}${DOT_IP}/32" "/etc/wireguard/${SERVER_WG_NIC}.conf")
+		DOT_EXISTS=$(grep -c "$(getIpv4ForDotIp "${DOT_IP}")/32" "/etc/wireguard/${SERVER_WG_NIC}.conf")
 		if [[ ${DOT_EXISTS} == '0' ]]; then
 			break
 		fi
@@ -531,10 +552,9 @@ function addGateway() {
 		exit 1
 	fi
 
-	BASE_IP="${SERVER_WG_IPV4::-1}"
+	DEFAULT_IPV4="$(getIpv4ForDotIp "${DOT_IP}")"
 	until [[ ${IPV4_EXISTS} == '0' ]]; do
-		read -rp "Client WireGuard IPv4: ${BASE_IP}" -e -i "${DOT_IP}" DOT_IP
-		CLIENT_WG_IPV4="${BASE_IP}${DOT_IP}"
+		read -rp "Client WireGuard IPv4: " -e -i "${DEFAULT_IPV4}" CLIENT_WG_IPV4
 		IPV4_EXISTS=$(grep -c "$CLIENT_WG_IPV4/32" "/etc/wireguard/${SERVER_WG_NIC}.conf")
 
 		if [[ ${IPV4_EXISTS} != 0 ]]; then
@@ -544,10 +564,9 @@ function addGateway() {
 		fi
 	done
 
-	BASE_IP="${SERVER_WG_IPV6::-2}"
+	DEFAULT_IPV6=$(getIpv6ForDotIp "${DOT_IP}")
 	until [[ ${IPV6_EXISTS} == '0' ]]; do
-		read -rp "Client WireGuard IPv6: ${BASE_IP}" -e -i "$(printf "%02x" $DOT_IP)" DOT_IP
-		CLIENT_WG_IPV6="${BASE_IP}${DOT_IP}"
+		read -rp "Client WireGuard IPv6: " -e -i "${DEFAULT_IPV6}" CLIENT_WG_IPV6
 		IPV6_EXISTS=$(grep -c "${CLIENT_WG_IPV6}/128" "/etc/wireguard/${SERVER_WG_NIC}.conf")
 
 		if [[ ${IPV6_EXISTS} != 0 ]]; then
@@ -592,29 +611,30 @@ AllowedIPs = ${CLIENT_WG_IPV4}/32,${CLIENT_WG_IPV6}/128,0.0.0.0/0,::/0\n" >>"/et
 
 	wgStop
 
-	sed -i -E '/^(PostUp|PostDown|Table)\s*=/d' "/etc/wireguard/${SERVER_WG_NIC}.conf"
+	sed -i -E "${CONF_RULES_RE}" "/etc/wireguard/${SERVER_WG_NIC}.conf"
 
 	RULES="Table = off
+FwMark = 0x574702
 PostUp = iptables -I INPUT -p udp --dport ${SERVER_PORT} -j ACCEPT
 PostUp = iptables -I FORWARD -i %i -j ACCEPT
 PostUp = ip6tables -I FORWARD -i %i -j ACCEPT
 PostUp = ip rule add from ${CLIENT_WG_IPV4} lookup main priority 80
-PostUp = ip rule add fwmark 0x1 lookup main priority 85
-PostUp = ip rule add sport ${SERVER_PORT} lookup main priority 86
+PostUp = ip rule add fwmark 0x574701 lookup main priority 85
+PostUp = ip rule add fwmark 0x574702 lookup main priority 86
 PostUp = ip rule add from ${WG_IPV4_NET} lookup 100 priority 100
 PostUp = ip rule add from all lookup 100 priority 105
 PostUp = ip route add default via ${CLIENT_WG_IPV4} dev %i table 100
-PostUp = iptables -t mangle -A PREROUTING -i ${SERVER_PUB_NIC} -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x1
+PostUp = iptables -t mangle -A PREROUTING -i ${SERVER_PUB_NIC} -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x574701
 PostUp = iptables -t mangle -A OUTPUT -j CONNMARK --restore-mark
 PostUp = iptables -t mangle -A PREROUTING -j CONNMARK --restore-mark
 PostUp = iptables -t nat -A POSTROUTING -o %i -j MASQUERADE
 PostUp = ip -6 rule add from ${CLIENT_WG_IPV6} lookup main priority 80
-PostUp = ip -6 rule add fwmark 0x1 lookup main priority 85
-PostUp = ip -6 rule add sport ${SERVER_PORT} lookup main priority 86
+PostUp = ip -6 rule add fwmark 0x574701 lookup main priority 85
+PostUp = ip -6 rule add fwmark 0x574702 lookup main priority 86
 PostUp = ip -6 rule add from ${WG_IPV6_NET} lookup 100 priority 100
 PostUp = ip -6 rule add from all lookup 100 priority 105
 PostUp = ip -6 route add default via ${CLIENT_WG_IPV6} dev %i table 100
-PostUp = ip6tables -t mangle -A PREROUTING -i ${SERVER_PUB_NIC} -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x1
+PostUp = ip6tables -t mangle -A PREROUTING -i ${SERVER_PUB_NIC} -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x574701
 PostUp = ip6tables -t mangle -A OUTPUT -j CONNMARK --restore-mark
 PostUp = ip6tables -t mangle -A PREROUTING -j CONNMARK --restore-mark
 PostUp = ip6tables -t nat -A POSTROUTING -o %i -j MASQUERADE
@@ -622,22 +642,22 @@ PostDown = while iptables -D INPUT -p udp --dport ${SERVER_PORT} -j ACCEPT 2>/de
 PostDown = while iptables -D FORWARD -i %i -j ACCEPT 2>/dev/null; do :; done
 PostDown = while ip6tables -D FORWARD -i %i -j ACCEPT 2>/dev/null; do :; done
 PostDown = while ip rule del from ${CLIENT_WG_IPV4} lookup main priority 80 2>/dev/null; do :; done
-PostDown = while ip rule del fwmark 0x1 lookup main priority 85 2>/dev/null; do :; done
-PostDown = while ip rule del sport ${SERVER_PORT} lookup main priority 86 2>/dev/null; do :; done
+PostDown = while ip rule del fwmark 0x574701 lookup main priority 85 2>/dev/null; do :; done
+PostDown = while ip rule del fwmark 0x574702 lookup main priority 86 2>/dev/null; do :; done
 PostDown = while ip rule del from ${WG_IPV4_NET} lookup 100 priority 100 2>/dev/null; do :; done
 PostDown = while ip rule del from all lookup 100 priority 105 2>/dev/null; do :; done
 PostDown = ip route flush table 100 || true
-PostDown = while iptables -t mangle -D PREROUTING -i ${SERVER_PUB_NIC} -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x1 2>/dev/null; do :; done
+PostDown = while iptables -t mangle -D PREROUTING -i ${SERVER_PUB_NIC} -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x574701 2>/dev/null; do :; done
 PostDown = while iptables -t mangle -D OUTPUT -j CONNMARK --restore-mark 2>/dev/null; do :; done
 PostDown = while iptables -t mangle -D PREROUTING -j CONNMARK --restore-mark 2>/dev/null; do :; done
 PostDown = while iptables -t nat -D POSTROUTING -o %i -j MASQUERADE 2>/dev/null; do :; done
 PostDown = while ip -6 rule del from ${CLIENT_WG_IPV6} lookup main priority 80 2>/dev/null; do :; done
-PostDown = while ip -6 rule del fwmark 0x1 lookup main priority 85 2>/dev/null; do :; done
-PostDown = while ip -6 rule del sport ${SERVER_PORT} lookup main priority 86 2>/dev/null; do :; done
+PostDown = while ip -6 rule del fwmark 0x574701 lookup main priority 85 2>/dev/null; do :; done
+PostDown = while ip -6 rule del fwmark 0x574702 lookup main priority 86 2>/dev/null; do :; done
 PostDown = while ip -6 rule del from ${WG_IPV6_NET} lookup 100 priority 100 2>/dev/null; do :; done
 PostDown = while ip -6 rule del from all lookup 100 priority 105 2>/dev/null; do :; done
 PostDown = ip -6 route flush table 100 || true
-PostDown = while ip6tables -t mangle -D PREROUTING -i ${SERVER_PUB_NIC} -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x1 2>/dev/null; do :; done
+PostDown = while ip6tables -t mangle -D PREROUTING -i ${SERVER_PUB_NIC} -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x574701 2>/dev/null; do :; done
 PostDown = while ip6tables -t mangle -D OUTPUT -j CONNMARK --restore-mark 2>/dev/null; do :; done
 PostDown = while ip6tables -t mangle -D PREROUTING -j CONNMARK --restore-mark 2>/dev/null; do :; done
 PostDown = while ip6tables -t nat -D POSTROUTING -o %i -j MASQUERADE 2>/dev/null; do :; done"
@@ -662,13 +682,15 @@ function revokeGateway() {
 	echo ""
 	read -rp "Do you really want to remove gateway peer? [y/n]: " -e REMOVE
 	if [[ ${REMOVE,,} != 'y' ]]; then
+		echo ""
+		echo "Removal aborted!"
 		exit 0
 	fi
 	
 	wgStop
 
 	sed -i "/^### Gateway\$/,/^$/d" "/etc/wireguard/${SERVER_WG_NIC}.conf"
-	sed -i -E '/^(PostUp|PostDown|Table)\s*=/d' "/etc/wireguard/${SERVER_WG_NIC}.conf"
+	sed -i -E "${CONF_RULES_RE}" "/etc/wireguard/${SERVER_WG_NIC}.conf"
 	
 	UPDATED_CONF=$(RULES="$(defaultPostRules)" awk '
 !inserted && (/^### (Client|Gateway)/ || /^\[Peer\]/) {
@@ -686,6 +708,9 @@ END {
 	# remove generated file
 	HOME_DIR=$(getHomeDirForClient "-")
 	rm -f "${HOME_DIR}/${SERVER_WG_NIC}-gateway-peer.conf"
+	
+	echo ""
+	echo "Gateway peer removed."
 }
 
 function uninstallWg() {
@@ -710,6 +735,11 @@ function uninstallWg() {
 		rm -f /etc/wireguard/params
 		rm -f "/etc/wireguard/${SERVER_WG_NIC}.conf"
 		rm -f /etc/sysctl.d/wg.conf
+
+		if [[ -L /etc/apparmor.d/force-complain/wg-quick ]]; then
+			rm -f /etc/apparmor.d/force-complain/wg-quick
+			apparmor_parser -r /etc/apparmor.d/wg-quick 2>/dev/null || true
+		fi
 
 		if [[ ${OS} == 'alpine' ]]; then
 			rc-service --quiet "wg-quick.${SERVER_WG_NIC}" status &>/dev/null
@@ -747,7 +777,7 @@ function manageMenu() {
 	echo "   1) Add a new user"
 	echo "   2) List all users"
 	echo "   3) Revoke existing user"
-	echo "   4) $( ((GW_EXISTS)) && echo "Revoke gateway peer (restore direct server routing)" || echo "Add gateway peer (route all server traffic through it)" )"
+	echo "   4) $( ((GW_EXISTS)) && echo "Remove gateway peer (restore direct server routing)" || echo "Add gateway peer (route all server traffic through it)" )"
 	echo "   5) Remove '${SERVER_WG_NIC}' interface"
 	echo "   6) Exit"
 	until [[ ${MENU_OPTION} =~ ^[1-6]$ ]]; do
