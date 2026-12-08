@@ -43,7 +43,7 @@ diff -NauBw ./send.c ./send.c
  				GFP_ATOMIC);
 @@ -249,2 +249,3 @@
  		is_keepalive = skb->len == message_data_len(0);
-+		skb_push_hidden_data(skb, peer, is_keepalive);
++		skb_push_hidden_data(skb, peer, skb->len);
  		if (likely(!wg_socket_send_skb_to_peer(peer, skb,
 diff -NauBw ./socket.c ./socket.c
 --- ./socket.c	2026-05-06 16:07:16.822033015 +0200
@@ -73,6 +73,14 @@ diff -NauBw ./socket.c ./socket.c
 diff -NauBw ./main.c ./main.c
 --- ./main.c	2026-05-06 16:07:16.822033015 +0200
 +++ ./main.c	2026-05-06 16:44:55.541329023 +0200
+@@ -9,1 +9,2 @@
+-#include "queueing.h"
++#include "hidden.h"
++#include "queueing.h"
+@@ -21,2 +21,3 @@
+ {
+ 	int ret;
++	fast_rng_init();
 @@ -39,2 +39,1 @@
 -	pr_info("WireGuard " WIREGUARD_VERSION " loaded. See www.wireguard.com for information.\n");
 -	pr_info("Copyright (C) 2015-2019 Jason A. Donenfeld <Jason@zx2c4.com>. All Rights Reserved.\n");
