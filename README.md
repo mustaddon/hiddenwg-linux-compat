@@ -4,11 +4,11 @@ This repository is a [fork](https://github.com/WireGuard/wireguard-linux-compat/
 
 ## Quick start
 
-### 1) Install the driver
+### 1) Install the module
 
 ```bash
-wget --no-cache -O hwg-install.sh https://raw.githubusercontent.com/mustaddon/hiddenwg-linux-compat/refs/heads/master/kernel-tree-scripts/install.sh
-sudo bash hwg-install.sh
+wget --no-cache -O hwg-module.sh https://raw.githubusercontent.com/mustaddon/hiddenwg-linux-compat/refs/heads/master/scripts/install-hwg-module.sh
+sudo bash hwg-module.sh 
 ```
 
 > [!IMPORTANT]
@@ -18,8 +18,8 @@ sudo bash hwg-install.sh
 ### 2) Set up the server
 
 ```bash
-wget --no-cache -O wg-server.sh https://raw.githubusercontent.com/mustaddon/hiddenwg-linux-compat/refs/heads/master/kernel-tree-scripts/server.sh
-sudo bash wg-server.sh
+wget --no-cache -O wg-server.sh https://raw.githubusercontent.com/mustaddon/hiddenwg-linux-compat/refs/heads/master/scripts/install-wg-server.sh
+sudo bash wg-server.sh 
 ```
 
 > [!NOTE]
@@ -30,7 +30,7 @@ sudo bash wg-server.sh
 The repository includes a dependency installer:
 
 ```bash
-sudo bash dev-scripts/setup.sh
+sudo bash scripts/dev-setup.sh
 ```
 
 Linux 5.6 and later include WireGuard in the kernel, but HiddenWG still needs to be built as an external module. Build it against the full kernel tree for the running system:
@@ -39,7 +39,7 @@ Linux 5.6 and later include WireGuard in the kernel, but HiddenWG still needs to
 make -C src KERNELDIR="/lib/modules/$(uname -r)/build" -j"$(nproc)"
 ```
 
-The target kernel must have a complete build tree installed. Building alone does not install or load the module; `dev-scripts/deploy.sh` is the step used to deploy it on a system where WireGuard is available as a loadable module.
+The target kernel must have a complete build tree installed. Building alone does not install or load the module; `scripts/dev-deploy.sh` is the step used to deploy it on a system where WireGuard is available as a loadable module.
 
 ## License
 
