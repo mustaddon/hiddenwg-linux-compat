@@ -11,7 +11,7 @@
 
 size_t prepare_skb_hidden(struct sk_buff *skb, struct wg_device *wg);
 
-void skb_push_hidden_handshake_cookie(void *skb, void *buffer, struct wg_device *wg);
+bool skb_push_hidden_handshake_cookie(void *skb, void *buffer, struct wg_device *wg);
 
 void skb_push_hidden_handshake(void *skb, void *buffer, struct wg_peer *peer);
 
@@ -22,10 +22,9 @@ struct quic_short_like {
 	u8 noize;
 } __attribute__((packed));
 
-#define HIDDEN_NOIZE 63
-#define HIDDEN_HS_LEN (sizeof(struct quic_short_like) + HIDDEN_NOIZE)
 #define	ERROR_HIDDEN_LEN 0xFFFF
-
+#define HIDDEN_NOIZE 63 // WARNING: HIDDEN_HEADER_LEN was moved to messages.h
+// #define HIDDEN_HEADER_LEN (sizeof(struct quic_short_like) + HIDDEN_NOIZE)
 
 
 DECLARE_PER_CPU(u64, fast_rng_state);

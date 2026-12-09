@@ -166,16 +166,18 @@ void skb_push_hidden_handshake(void *skb, void *buffer, struct wg_peer *peer)
     xor_head(quic, peer->handshake.remote_static);
 }
 
-void skb_push_hidden_handshake_cookie(void *skb, void *buffer, struct wg_device *wg)
+bool skb_push_hidden_handshake_cookie(void *skb, void *buffer, struct wg_device *wg)
 {
     struct wg_peer *peer = NULL;
 
 	if (unlikely(!wg_index_hashtable_lookup(wg->index_hashtable,
             INDEX_HASHTABLE_HANDSHAKE | INDEX_HASHTABLE_KEYPAIR,
             ((struct message_handshake_cookie *)buffer)->receiver_index, &peer)))
-		return;
+		return false;
     
     skb_push_hidden_handshake(skb, buffer, peer);
+    wg_peer_put(peer);
+    return true;
 }
 
 void skb_push_hidden_data(struct sk_buff *skb, struct wg_peer *peer, unsigned int data_len)
