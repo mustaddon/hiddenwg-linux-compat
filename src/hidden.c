@@ -79,6 +79,9 @@ size_t prepare_skb_hidden(struct sk_buff *skb, struct wg_device *wg)
 
     xor_head(quic, wg->static_identity.static_public);
 
+    if (unlikely((quic->flags & 0xE0) != 0x40))
+        return ERROR_HIDDEN_LEN;
+
     if (likely((quic->flags & 1) == 0))
     {
         type = MESSAGE_DATA;
@@ -137,9 +140,10 @@ void skb_push_hidden_handshake(void *skb, void *buffer, struct wg_peer *peer)
     struct quic_short_like *quic;
     u8 hlen;
     u8 type = *(u8 *)buffer;
+    u64 r = fast_rand_u64();
     
-    *(u32 *)buffer = fast_rand_u32();
-    hlen = *(u8 *)buffer & HIDDEN_NOIZE;
+    *(u32 *)buffer = (u32)(r >> 32);
+    hlen = (u8)(r & HIDDEN_NOIZE);
     quic = (struct quic_short_like *)skb_push(skb, sizeof(struct quic_short_like) + hlen);
     if (hlen > 0) fast_rand_bytes(((u8 *)quic)+sizeof(struct quic_short_like), hlen);
     quic->flags = (((u8 *)buffer)[1]&0x1E) | 0x41;
@@ -179,11 +183,13 @@ void skb_push_hidden_data(struct sk_buff *skb, struct wg_peer *peer, unsigned in
     u8 *buffer = (u8 *)(skb->data);
     struct quic_short_like *quic = (struct quic_short_like *)buffer;
     u8 hlen;
+    u64 r;
 
     if (unlikely(!pskb_may_pull(skb, sizeof(struct message_data))))
         return;
 
-    *(u32 *)buffer = fast_rand_u32();
+    r = fast_rand_u64();
+    *(u32 *)buffer = (u32)(r >> 32);
     
     if (data_len > 896) 
     {
@@ -191,7 +197,7 @@ void skb_push_hidden_data(struct sk_buff *skb, struct wg_peer *peer, unsigned in
     }
     else
     {
-        hlen = *(u32 *)buffer & HIDDEN_NOIZE;
+        hlen = (u8)(r & HIDDEN_NOIZE);
         quic = (struct quic_short_like *)skb_push(skb, sizeof(struct quic_short_like)+hlen);
         if (hlen > 0) fast_rand_bytes(((u8 *)quic)+sizeof(struct quic_short_like), hlen);
         quic->flags = (*(u32 *)buffer & 0x1E) | 0x41;
