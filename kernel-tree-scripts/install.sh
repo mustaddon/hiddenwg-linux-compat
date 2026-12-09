@@ -132,23 +132,82 @@ restore_original_module() {
     modprobe wireguard
 }
 
-restart_wg() {
+STOPPED_SYSTEMD_UNITS=()
+STOPPED_RC_SERVICES=()
+STOPPED_WG_INTERFACES=()
+
+stop_wg() {
+    local unit service iface
+    local stopped_any=false
+
     if command -v systemctl >/dev/null 2>&1; then
-        systemctl restart 'wg-quick@*'
+        local -a active_units
+        mapfile -t active_units < <(
+            systemctl list-units --type=service --state=active --no-legend 'wg-quick@*.service' 2>/dev/null |
+                awk '{print $1}'
+        )
+        for unit in "${active_units[@]}"; do
+            [ -n "$unit" ] || continue
+            if systemctl stop "$unit"; then
+                STOPPED_SYSTEMD_UNITS+=("$unit")
+                stopped_any=true
+            else
+                echo "Error: Could not stop '$unit'." >&2
+                return 1
+            fi
+        done
     elif command -v rc-service >/dev/null 2>&1; then
-        local service
-        local found=false
         for service in /etc/init.d/wg-quick*; do
             [ -x "$service" ] || continue
-            found=true
-            rc-service "$(basename -- "$service")" restart
+            service="$(basename -- "$service")"
+            if rc-service --quiet "$service" status >/dev/null 2>&1; then
+                if rc-service "$service" stop; then
+                    STOPPED_RC_SERVICES+=("$service")
+                    stopped_any=true
+                else
+                    echo "Error: Could not stop '$service'." >&2
+                    return 1
+                fi
+            fi
         done
-        if [ "$found" = false ]; then
-            echo "Warning: No wg-quick OpenRC service was found." >&2
-        fi
-    else
-        echo "Warning: Neither systemctl nor rc-service is available; WireGuard services were not restarted." >&2
     fi
+
+    local wg_interfaces
+    if WG_INTERFACES="$(wg show interfaces 2>/dev/null)"; then
+        for iface in $WG_INTERFACES; do
+            if wg-quick down "$iface"; then
+                STOPPED_WG_INTERFACES+=("$iface")
+                stopped_any=true
+            else
+                echo "Error: Could not stop WireGuard interface '$iface'." >&2
+                return 1
+            fi
+        done
+    fi
+
+    if [ "$stopped_any" = true ]; then
+        echo "WireGuard interfaces and services stopped before module replacement."
+    fi
+}
+
+restart_wg() {
+    local unit service iface
+
+    for unit in "${STOPPED_SYSTEMD_UNITS[@]}"; do
+        systemctl start "$unit" || echo "Error: Could not restart '$unit'." >&2
+    done
+
+    for service in "${STOPPED_RC_SERVICES[@]}"; do
+        rc-service "$service" start || echo "Error: Could not restart '$service'." >&2
+    done
+
+    for iface in "${STOPPED_WG_INTERFACES[@]}"; do
+        if [ -r "/etc/wireguard/$iface.conf" ] && command -v wg-quick >/dev/null 2>&1; then
+            wg-quick up "$iface" || echo "Error: Could not restart WireGuard interface '$iface'." >&2
+        else
+            echo "Warning: Cannot restart interface '$iface' without '/etc/wireguard/$iface.conf'." >&2
+        fi
+    done
 }
 
 remove_installed_module_files() {
@@ -178,6 +237,10 @@ uninstall_module() {
         return 1
     fi
 
+    if ! stop_wg; then
+        echo "Error: Could not stop running WireGuard interfaces." >&2
+        return 1
+    fi
     if [ -d /sys/module/wireguard ]; then
         modprobe -r wireguard
     fi
@@ -259,6 +322,11 @@ cleanup_module_temps() {
 }
 
 install_module() {
+    if ! stop_wg; then
+        echo "Error: Could not stop running WireGuard interfaces." >&2
+        return 1
+    fi
+
     if [ ! -f "$MOD_BAK" ]; then
         backup_tmp="$(mktemp "$MOD_DIR/.wireguard-backup.XXXXXX")" || return 1
         backup_name_tmp="$(mktemp "$MOD_DIR/.wireguard-backup-name.XXXXXX")" || return 1
@@ -297,8 +365,10 @@ if ! install_module; then
     if { [ "$module_files_changed" = true ] || [ "$module_unloaded" = true ]; } &&
         [ -f "$MOD_BAK" ] && restore_original_module; then
         rm -f -- "$MOD_BAK" "$MOD_BAK_NAME"
+        restart_wg
         echo "Previous WireGuard module restored." >&2
     elif [ "$module_files_changed" = false ] && [ "$module_unloaded" = false ]; then
+        restart_wg
         if [ "$backup_created" = true ]; then
             rm -f -- "$MOD_BAK" "$MOD_BAK_NAME"
         fi
