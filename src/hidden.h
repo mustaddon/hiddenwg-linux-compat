@@ -17,14 +17,14 @@ void skb_push_hidden_handshake(void *skb, void *buffer, struct wg_peer *peer);
 
 void skb_push_hidden_data(struct sk_buff *skb, struct wg_peer *peer, unsigned int data_len);
 
-struct quic_short_like {
+struct quic_like {
 	u8 flags;
 	u8 noize;
 } __attribute__((packed));
 
 #define	ERROR_HIDDEN_LEN 0xFFFF
 #define HIDDEN_NOIZE 63 // WARNING: HIDDEN_HEADER_LEN was moved to messages.h
-// #define HIDDEN_HEADER_LEN (sizeof(struct quic_short_like) + HIDDEN_NOIZE)
+// #define HIDDEN_HEADER_LEN (sizeof(struct quic_like) + HIDDEN_NOIZE)
 
 
 DECLARE_PER_CPU(u64, fast_rng_state);

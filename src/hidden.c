@@ -62,7 +62,7 @@ static void xor_data(void *skb, u32 *mask)
     ptr[3] ^= zero^mask[3];
 }
 
-static void xor_head(struct quic_short_like *quic, u8 *mask)
+static void xor_head(struct quic_like *quic, u8 *mask)
 {
     quic->flags = (quic->flags&0xF0)|((quic->flags^mask[3])&0x0F);
     quic->noize ^= mask[7];
@@ -72,7 +72,7 @@ size_t prepare_skb_hidden(struct sk_buff *skb, struct wg_device *wg)
 {
     int type;
     u8 hlen = 0;
-    struct quic_short_like *quic = (struct quic_short_like *)(skb->data);
+    struct quic_like *quic = (struct quic_like *)(skb->data);
 
     if (unlikely(!pskb_may_pull(skb, 32)))
         return ERROR_HIDDEN_LEN;
@@ -94,7 +94,7 @@ size_t prepare_skb_hidden(struct sk_buff *skb, struct wg_device *wg)
     else
     {
         type = (quic->noize)>>6;
-        hlen = sizeof(struct quic_short_like) + ((quic->noize)&HIDDEN_NOIZE);
+        hlen = sizeof(struct quic_like) + ((quic->noize)&HIDDEN_NOIZE);
 
         if (unlikely(!pskb_may_pull(skb, hlen)))
             return ERROR_HIDDEN_LEN;
@@ -137,17 +137,17 @@ size_t prepare_skb_hidden(struct sk_buff *skb, struct wg_device *wg)
 
 void skb_push_hidden_handshake(void *skb, void *buffer, struct wg_peer *peer)
 {
-    struct quic_short_like *quic;
+    struct quic_like *quic;
     u8 hlen;
     u8 type = *(u8 *)buffer;
     u64 r = fast_rand_u64();
     
     *(u32 *)buffer = (u32)(r >> 32);
     hlen = (u8)(r & HIDDEN_NOIZE);
-    quic = (struct quic_short_like *)skb_push(skb, sizeof(struct quic_short_like) + hlen);
-    if (hlen > 0) fast_rand_bytes(((u8 *)quic)+sizeof(struct quic_short_like), hlen);
-    quic->flags = (((u8 *)buffer)[1]&0x1E) | 0x41;
-    quic->noize = (type<<6) | hlen;
+    quic = (struct quic_like *)skb_push(skb, sizeof(struct quic_like) + hlen);
+    if (hlen > 0) fast_rand_bytes(((u8 *)quic)+sizeof(struct quic_like), hlen);
+    quic->flags = ((r >> 16) & 0x1E) | 0x41;
+    quic->noize = (type << 6) | hlen;
 
     switch (type) {
         case MESSAGE_HANDSHAKE_INITIATION:
@@ -183,7 +183,7 @@ bool skb_push_hidden_handshake_cookie(void *skb, void *buffer, struct wg_device 
 void skb_push_hidden_data(struct sk_buff *skb, struct wg_peer *peer, unsigned int data_len)
 {
     u8 *buffer = (u8 *)(skb->data);
-    struct quic_short_like *quic = (struct quic_short_like *)buffer;
+    struct quic_like *quic = (struct quic_like *)buffer;
     u8 hlen;
     u64 r;
 
@@ -200,9 +200,9 @@ void skb_push_hidden_data(struct sk_buff *skb, struct wg_peer *peer, unsigned in
     else
     {
         hlen = (u8)(r & HIDDEN_NOIZE);
-        quic = (struct quic_short_like *)skb_push(skb, sizeof(struct quic_short_like)+hlen);
-        if (hlen > 0) fast_rand_bytes(((u8 *)quic)+sizeof(struct quic_short_like), hlen);
-        quic->flags = (*(u32 *)buffer & 0x1E) | 0x41;
+        quic = (struct quic_like *)skb_push(skb, sizeof(struct quic_like)+hlen);
+        if (hlen > 0) fast_rand_bytes(((u8 *)quic)+sizeof(struct quic_like), hlen);
+        quic->flags = ((r >> 16) & 0x1E) | 0x41;
         quic->noize = hlen;
     }
 
