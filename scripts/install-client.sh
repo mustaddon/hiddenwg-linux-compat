@@ -256,6 +256,22 @@ start_interface() {
     fi
 }
 
+interface_running() {
+    local interface="$1"
+
+    if command -v wg >/dev/null 2>&1 && wg show "$interface" >/dev/null 2>&1; then
+        return 0
+    fi
+
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl is-active --quiet "wg-quick@$interface"
+    elif command -v rc-service >/dev/null 2>&1; then
+        rc-service "wg-quick.$interface" status >/dev/null 2>&1
+    else
+        return 1
+    fi
+}
+
 if [ "$#" -eq 1 ] && [[ "$1" =~ ^[a-zA-Z0-9_-]+$ ]] && [[ "$1" != *'[Interface]'* ]] && [ ! -f "$1" ] && [ ! -e "$1" ]; then
     INTERFACE_NAME="$1"
     INTERFACE_NAME="${INTERFACE_NAME%.conf}"
@@ -272,16 +288,74 @@ if [ "$#" -eq 1 ] && [[ "$1" =~ ^[a-zA-Z0-9_-]+$ ]] && [[ "$1" != *'[Interface]'
 
     if is_gateway_peer_config "$(cat -- "$TARGET")"; then
         echo -e "${ORANGE}Gateway peer configuration detected.${NC}"
-        configure_gateway_forwarding
     fi
 
-    if wg-quick up "$TARGET"; then
-        echo -e "${GREEN}Interface '$INTERFACE_NAME' is running.${NC}"
-        exit 0
-    else
-        echo -e "${RED}Could not start interface '$INTERFACE_NAME'.${NC}" >&2
-        exit 1
-    fi
+    echo -e "${ORANGE}Interface '$INTERFACE_NAME' already exists: $TARGET${NC}"
+    echo "Choose an action:"
+    echo "  1) $(interface_running "$INTERFACE_NAME" && echo "Stop" || echo "Start") existing interface"
+    echo "  2) Remove existing interface"
+    echo "  3) $(interface_autostart_enabled "$INTERFACE_NAME" && echo "Disable" || echo "Enable") automatic startup"
+    echo "  4) Cancel"
+
+    ACTION=""
+    until [[ ${ACTION} =~ ^[1-4]$ ]]; do
+        read -rp "Select an action [1-4]: " ACTION
+    done
+
+    case "$ACTION" in
+        1)
+            if interface_running "$INTERFACE_NAME"; then
+                if command -v systemctl >/dev/null 2>&1; then
+                    systemctl stop "wg-quick@$INTERFACE_NAME" >/dev/null 2>&1
+                elif command -v rc-service >/dev/null 2>&1 && [ -f "/etc/init.d/wg-quick.$INTERFACE_NAME" ]; then
+                    rc-service "wg-quick.$INTERFACE_NAME" stop >/dev/null 2>&1
+                else
+                    wg-quick down "$TARGET" >/dev/null 2>&1
+                fi
+
+                if interface_running "$INTERFACE_NAME"; then
+                    wg-quick down "$TARGET" >/dev/null 2>&1 || true
+                fi
+
+                if interface_running "$INTERFACE_NAME"; then
+                    echo -e "${RED}Could not stop interface '$INTERFACE_NAME'.${NC}" >&2
+                    exit 1
+                fi
+                echo -e "${GREEN}Interface '$INTERFACE_NAME' stopped.${NC}"
+            else
+                if is_gateway_peer_config "$(cat -- "$TARGET")"; then
+                    configure_gateway_forwarding
+                fi
+                if start_interface "$INTERFACE_NAME"; then
+                    echo -e "${GREEN}Interface '$INTERFACE_NAME' is running.${NC}"
+                else
+                    echo -e "${RED}Could not start interface '$INTERFACE_NAME'.${NC}" >&2
+                    exit 1
+                fi
+            fi
+            exit 0
+            ;;
+        2)
+            remove_interface "$INTERFACE_NAME"
+            exit 0
+            ;;
+        3)
+            if interface_autostart_enabled "$INTERFACE_NAME"; then
+                disable_interface_autostart "$INTERFACE_NAME"
+                echo -e "${GREEN}Automatic startup disabled for '$INTERFACE_NAME'.${NC}"
+            elif enable_interface_autostart "$INTERFACE_NAME"; then
+                echo -e "${GREEN}Automatic startup enabled for '$INTERFACE_NAME'.${NC}"
+            else
+                echo -e "${RED}Could not configure automatic startup for '$INTERFACE_NAME'.${NC}" >&2
+                exit 1
+            fi
+            exit 0
+            ;;
+        4)
+            echo "Action cancelled."
+            exit 0
+            ;;
+    esac
 fi
 
 CONFIG_TEXT=""
