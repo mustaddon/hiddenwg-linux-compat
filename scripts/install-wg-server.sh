@@ -133,7 +133,7 @@ function getIpv6ForDotIp() {
 	local DOT=$1
 	local last="${SERVER_WG_IPV6##*:}"
 	local prefix="${SERVER_WG_IPV6%:*}"
-	local host=$(( (16#${last} / 256) * 256 + DOT ))
+	local host=$(( (16#${last:-0} / 256) * 256 + DOT ))
 	printf "%s:%x" "$prefix" "$host"
 }
 
@@ -153,10 +153,18 @@ function installQuestions() {
 	fi
 	read -rp "IPv4 or IPv6 public address: " -e -i "${SERVER_PUB_IP}" SERVER_PUB_IP
 
-	# Detect public interface and pre-fill for the user
-	SERVER_NIC="$(ip -4 route ls | grep default | awk '/dev/ {for (i=1; i<=NF; i++) if ($i == "dev") print $(i+1)}' | head -1)"
-	until [[ ${SERVER_PUB_NIC} =~ ^[a-zA-Z0-9_]+$ ]]; do
-		read -rp "Public interface: " -e -i "${SERVER_NIC}" SERVER_PUB_NIC
+	# Detect public interfaces separately for IPv4 and IPv6
+	SERVER_NIC_4="$(ip -4 route show default 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i == "dev") {print $(i+1); exit}}')"
+	SERVER_NIC_6="$(ip -6 route show default 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i == "dev") {print $(i+1); exit}}')"
+
+	until [[ ${SERVER_PUB_NIC} =~ ^[a-zA-Z0-9_.-]+$ ]]; do
+		read -rp "Public IPv4 interface: " -e -i "${SERVER_NIC_4}" SERVER_PUB_NIC
+	done
+
+	SERVER_PUB_NIC6="${SERVER_NIC_6}"
+	read -rp "Public IPv6 interface (leave empty if IPv6 is unavailable): " -e -i "${SERVER_NIC_6}" SERVER_PUB_NIC6
+	until [[ -z ${SERVER_PUB_NIC6} || ${SERVER_PUB_NIC6} =~ ^[a-zA-Z0-9_.-]+$ ]]; do
+		read -rp "Public IPv6 interface (leave empty if IPv6 is unavailable): " -e -i "${SERVER_NIC_6}" SERVER_PUB_NIC6
 	done
 
 	until [[ ${SERVER_WG_NIC} =~ ^[a-zA-Z0-9_]+$ && ${#SERVER_WG_NIC} -lt 16 ]]; do
@@ -172,7 +180,7 @@ function installQuestions() {
 	done
 
 	# Generate random number within private ports range
-	RANDOM_PORT=$(shuf -i4000-9999 -n1)
+	# RANDOM_PORT=$(shuf -i4000-9999 -n1)
 	until [[ ${SERVER_PORT} =~ ^[0-9]+$ ]] && [ "${SERVER_PORT}" -ge 1 ] && [ "${SERVER_PORT}" -le 65535 ]; do
 		read -rp "Server WireGuard port [1-65535]: " -e -i 443 SERVER_PORT
 	done
@@ -208,22 +216,33 @@ function calcAdditionalParams() {
 }
 
 function defaultPostRules() {
+	IP6_POSTUP=""
+	IP6_POSTDOWN=""
+	IP6_FIREWALL_POSTUP=""
+	IP6_FIREWALL_POSTDOWN=""
+	if [[ -n ${SERVER_PUB_NIC6:-} ]]; then
+		IP6_POSTUP="PostUp = ip6tables -I FORWARD -i ${SERVER_WG_NIC} -j ACCEPT
+PostUp = ip6tables -t nat -A POSTROUTING -o ${SERVER_PUB_NIC6} -j MASQUERADE"
+		IP6_POSTDOWN="PostDown = ip6tables -D FORWARD -i ${SERVER_WG_NIC} -j ACCEPT
+PostDown = ip6tables -t nat -D POSTROUTING -o ${SERVER_PUB_NIC6} -j MASQUERADE"
+		IP6_FIREWALL_POSTUP=" && firewall-cmd --add-rich-rule='rule family=ipv6 source address=${WG_IPV6_NET} masquerade'"
+		IP6_FIREWALL_POSTDOWN=" && firewall-cmd --remove-rich-rule='rule family=ipv6 source address=${WG_IPV6_NET} masquerade'"
+	fi
+
 	if pgrep firewalld >/dev/null; then
-		echo "PostUp = firewall-cmd --zone=public --add-interface=${SERVER_WG_NIC} && firewall-cmd --add-port ${SERVER_PORT}/udp && firewall-cmd --add-rich-rule='rule family=ipv4 source address=${WG_IPV4_NET} masquerade' && firewall-cmd --add-rich-rule='rule family=ipv6 source address=${WG_IPV6_NET} masquerade'
-PostDown = firewall-cmd --zone=public --add-interface=${SERVER_WG_NIC} && firewall-cmd --remove-port ${SERVER_PORT}/udp && firewall-cmd --remove-rich-rule='rule family=ipv4 source address=${WG_IPV4_NET} masquerade' && firewall-cmd --remove-rich-rule='rule family=ipv6 source address=${WG_IPV6_NET} masquerade'"
+		echo "PostUp = firewall-cmd --zone=public --add-interface=${SERVER_WG_NIC} && firewall-cmd --add-port ${SERVER_PORT}/udp && firewall-cmd --add-rich-rule='rule family=ipv4 source address=${WG_IPV4_NET} masquerade'${IP6_FIREWALL_POSTUP}
+PostDown = firewall-cmd --zone=public --remove-interface=${SERVER_WG_NIC}${IP6_FIREWALL_POSTDOWN}"
 	else
 		echo "PostUp = iptables -I INPUT -p udp --dport ${SERVER_PORT} -j ACCEPT
 PostUp = iptables -I FORWARD -i ${SERVER_PUB_NIC} -o ${SERVER_WG_NIC} -j ACCEPT
 PostUp = iptables -I FORWARD -i ${SERVER_WG_NIC} -j ACCEPT
 PostUp = iptables -t nat -A POSTROUTING -o ${SERVER_PUB_NIC} -j MASQUERADE
-PostUp = ip6tables -I FORWARD -i ${SERVER_WG_NIC} -j ACCEPT
-PostUp = ip6tables -t nat -A POSTROUTING -o ${SERVER_PUB_NIC} -j MASQUERADE
+${IP6_POSTUP}
 PostDown = iptables -D INPUT -p udp --dport ${SERVER_PORT} -j ACCEPT
 PostDown = iptables -D FORWARD -i ${SERVER_PUB_NIC} -o ${SERVER_WG_NIC} -j ACCEPT
 PostDown = iptables -D FORWARD -i ${SERVER_WG_NIC} -j ACCEPT
 PostDown = iptables -t nat -D POSTROUTING -o ${SERVER_PUB_NIC} -j MASQUERADE
-PostDown = ip6tables -D FORWARD -i ${SERVER_WG_NIC} -j ACCEPT
-PostDown = ip6tables -t nat -D POSTROUTING -o ${SERVER_PUB_NIC} -j MASQUERADE"
+${IP6_POSTDOWN}"
 	fi
 }
 
@@ -235,7 +254,10 @@ function installWireGuard() {
 	# Install WireGuard tools and module
 	if [[ ${OS} == 'ubuntu' ]] || [[ ${OS} == 'debian' ]]; then
 		apt-get update
-		installPackages apt-get install -y wireguard-tools iptables resolvconf qrencode
+		installPackages apt-get install -y wireguard-tools iptables qrencode
+		if ! command -v resolvectl >/dev/null 2>&1; then
+			installPackages apt-get install -y openresolv
+		fi
 	elif [[ ${OS} == 'fedora' ]]; then
 		if [[ ${VERSION_ID} -lt 32 ]]; then
 			installPackages dnf install -y dnf-plugins-core
@@ -272,10 +294,13 @@ function installWireGuard() {
 
 	# Fix AppArmor restrictions on Ubuntu (24.10 / 26.04+) for privileged ports (< 1024) and custom PostUp rules
 	if [[ ${OS} == 'ubuntu' || ${OS} == 'debian' ]] && [[ -f /etc/apparmor.d/wg-quick ]]; then
-		if [[ ${SERVER_PORT} -lt 1024 ]] && [[ -d /etc/apparmor.d/force-complain ]]; then
+		if [[ ${SERVER_PORT} -lt 1024 ]]; then
 			mkdir -p /etc/apparmor.d/force-complain
 			ln -sf /etc/apparmor.d/wg-quick /etc/apparmor.d/force-complain/wg-quick
 			apparmor_parser -r -C /etc/apparmor.d/wg-quick 2>/dev/null || true
+		elif [[ -L /etc/apparmor.d/force-complain/wg-quick ]]; then
+			rm -f /etc/apparmor.d/force-complain/wg-quick
+			apparmor_parser -r /etc/apparmor.d/wg-quick 2>/dev/null || true
 		fi
 	fi
 
@@ -290,6 +315,7 @@ function installWireGuard() {
 	# Save WireGuard settings
 	echo "SERVER_PUB_IP=${SERVER_PUB_IP}
 SERVER_PUB_NIC=${SERVER_PUB_NIC}
+SERVER_PUB_NIC6=${SERVER_PUB_NIC6}
 SERVER_WG_NIC=${SERVER_WG_NIC}
 SERVER_WG_IPV4=${SERVER_WG_IPV4}
 SERVER_WG_IPV6=${SERVER_WG_IPV6}
@@ -372,6 +398,9 @@ function newClient() {
 		fi
 	fi
 	ENDPOINT="${SERVER_PUB_IP}:${SERVER_PORT}"
+	CLIENT_EXISTS=1
+	IPV4_EXISTS=1
+	IPV6_EXISTS=1
 
 	echo ""
 	echo "Client configuration"
@@ -526,6 +555,29 @@ function wgStart() {
 
 CONF_RULES_RE='/^(PostUp|PostDown|Table|FwMark)\s*=/d'
 
+function insertRulesIntoWgConf() {
+	local rules="$1"
+	local conf="$2"
+	local tmp_conf
+
+	tmp_conf=$(mktemp "${conf}.tmp.XXXXXX") || return 1
+	if ! awk -v rules="$rules" '
+!inserted && (/^### (Client|Gateway)/ || /^\[Peer\]/) {
+	print rules ""
+	inserted = 1
+}
+{ print }
+END {
+	if (!inserted) print rules
+}
+' "$conf" > "$tmp_conf"; then
+		rm -f -- "$tmp_conf"
+		return 1
+	fi
+	chmod 600 "$tmp_conf" || { rm -f -- "$tmp_conf"; return 1; }
+	mv -f -- "$tmp_conf" "$conf"
+}
+
 function addGateway() {
 	# If SERVER_PUB_IP is IPv6, add brackets if missing
 	if [[ ${SERVER_PUB_IP} =~ .*:.* ]]; then
@@ -553,6 +605,7 @@ function addGateway() {
 	fi
 
 	DEFAULT_IPV4="$(getIpv4ForDotIp "${DOT_IP}")"
+	IPV4_EXISTS=${IPV4_EXISTS:-1}
 	until [[ ${IPV4_EXISTS} == '0' ]]; do
 		read -rp "Client WireGuard IPv4: " -e -i "${DEFAULT_IPV4}" CLIENT_WG_IPV4
 		IPV4_EXISTS=$(grep -c "$CLIENT_WG_IPV4/32" "/etc/wireguard/${SERVER_WG_NIC}.conf")
@@ -565,6 +618,7 @@ function addGateway() {
 	done
 
 	DEFAULT_IPV6=$(getIpv6ForDotIp "${DOT_IP}")
+	IPV6_EXISTS=${IPV6_EXISTS:-1}
 	until [[ ${IPV6_EXISTS} == '0' ]]; do
 		read -rp "Client WireGuard IPv6: " -e -i "${DEFAULT_IPV6}" CLIENT_WG_IPV6
 		IPV6_EXISTS=$(grep -c "${CLIENT_WG_IPV6}/128" "/etc/wireguard/${SERVER_WG_NIC}.conf")
@@ -587,8 +641,8 @@ function addGateway() {
 	echo "[Interface]
 PrivateKey = ${CLIENT_PRIV_KEY}
 Address = ${CLIENT_WG_IPV4}/24,${CLIENT_WG_IPV6}/120
-PostUp = iptables -I FORWARD -i %i -j ACCEPT; iptables -I FORWARD -o %i -j ACCEPT; iptables -t nat -A POSTROUTING -o \$(ip -4 route show default | awk '{print \$5; exit}') -j MASQUERADE
-PostDown = iptables -D FORWARD -i %i -j ACCEPT; iptables -D FORWARD -o %i -j ACCEPT; iptables -t nat -D POSTROUTING -o \$(ip -4 route show default | awk '{print \$5; exit}') -j MASQUERADE
+PostUp = iptables -I FORWARD -i %i -j ACCEPT; iptables -I FORWARD -o %i -j ACCEPT; IF4=\$(ip -4 route show default | awk '{print \$5; exit}'); [ -n \"\$IF4\" ] && { iptables -t nat -A POSTROUTING -o \"\$IF4\" -j MASQUERADE; } || true
+PostDown = iptables -D FORWARD -i %i -j ACCEPT; iptables -D FORWARD -o %i -j ACCEPT; IF4=\$(ip -4 route show default | awk '{print \$5; exit}'); [ -n \"\$IF4\" ] && { iptables -t nat -D POSTROUTING -o \"\$IF4\" -j MASQUERADE; } || true
 PostUp = IF6=\$(ip -6 route show default | awk '{print \$5; exit}'); [ -n \"\$IF6\" ] && { ip6tables -I FORWARD -i %i -j ACCEPT; ip6tables -I FORWARD -o %i -j ACCEPT; ip6tables -t nat -A POSTROUTING -o \"\$IF6\" -j MASQUERADE; } || true
 PostDown = IF6=\$(ip -6 route show default | awk '{print \$5; exit}'); [ -n \"\$IF6\" ] && { ip6tables -D FORWARD -i %i -j ACCEPT; ip6tables -D FORWARD -o %i -j ACCEPT; ip6tables -t nat -D POSTROUTING -o \"\$IF6\" -j MASQUERADE; } || true
 
@@ -613,65 +667,99 @@ AllowedIPs = ${CLIENT_WG_IPV4}/32,${CLIENT_WG_IPV6}/128,0.0.0.0/0,::/0\n" >>"/et
 
 	sed -i -E "${CONF_RULES_RE}" "/etc/wireguard/${SERVER_WG_NIC}.conf"
 
+	# Custom iptables/ip6tables rules require AppArmor complain mode on modern Ubuntu.
+	if [[ ${OS} == 'ubuntu' || ${OS} == 'debian' ]] && [[ -f /etc/apparmor.d/wg-quick ]]; then
+		mkdir -p /etc/apparmor.d/force-complain
+		ln -sf /etc/apparmor.d/wg-quick /etc/apparmor.d/force-complain/wg-quick
+		apparmor_parser -r -C /etc/apparmor.d/wg-quick 2>/dev/null || true
+	fi
+
+	CONNTRACK_IPV4_POSTUP=""
+	CONNTRACK_IPV4_POSTDOWN=""
+	CONNTRACK_IPV6_POSTUP=""
+	CONNTRACK_IPV6_POSTDOWN=""
+	if modprobe nf_conntrack 2>/dev/null; then
+		if [ -r /proc/net/nf_conntrack ] || [ -r /proc/net/stat/nf_conntrack ]; then
+			CONNTRACK_IPV4_POSTUP="PostUp = ip rule add fwmark 0x574701 lookup main priority 85
+PostUp = ip rule add from all lookup 100 priority 105
+PostUp = iptables -t mangle -A PREROUTING -j CONNMARK --restore-mark
+PostUp = iptables -t mangle -A PREROUTING -i ${SERVER_PUB_NIC} -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x574701
+PostUp = iptables -t mangle -A OUTPUT -j CONNMARK --restore-mark"
+			CONNTRACK_IPV4_POSTDOWN="PostDown = while ip rule del fwmark 0x574701 lookup main priority 85 2>/dev/null; do :; done
+PostDown = while ip rule del from all lookup 100 priority 105 2>/dev/null; do :; done
+PostDown = while iptables -t mangle -D PREROUTING -i ${SERVER_PUB_NIC} -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x574701 2>/dev/null; do :; done
+PostDown = while iptables -t mangle -D OUTPUT -j CONNMARK --restore-mark 2>/dev/null; do :; done
+PostDown = while iptables -t mangle -D PREROUTING -j CONNMARK --restore-mark 2>/dev/null; do :; done"
+			if [[ -n ${SERVER_WG_IPV6:-} ]]; then
+				CONNTRACK_IPV6_PREROUTING_MARK=""
+				CONNTRACK_IPV6_PREROUTING_DEL=""
+				if [[ -n ${SERVER_PUB_NIC6:-} ]]; then
+					CONNTRACK_IPV6_PREROUTING_MARK="PostUp = ip6tables -t mangle -A PREROUTING -i ${SERVER_PUB_NIC6} -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x574701"
+					CONNTRACK_IPV6_PREROUTING_DEL="PostDown = while ip6tables -t mangle -D PREROUTING -i ${SERVER_PUB_NIC6} -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x574701 2>/dev/null; do :; done"
+				fi
+				CONNTRACK_IPV6_POSTUP="PostUp = ip -6 rule add fwmark 0x574701 lookup main priority 85
+PostUp = ip -6 rule add from all lookup 100 priority 105
+PostUp = ip6tables -t mangle -A PREROUTING -j CONNMARK --restore-mark
+${CONNTRACK_IPV6_PREROUTING_MARK}
+PostUp = ip6tables -t mangle -A OUTPUT -j CONNMARK --restore-mark"
+				CONNTRACK_IPV6_POSTDOWN="PostDown = while ip -6 rule del fwmark 0x574701 lookup main priority 85 2>/dev/null; do :; done
+PostDown = while ip -6 rule del from all lookup 100 priority 105 2>/dev/null; do :; done
+${CONNTRACK_IPV6_PREROUTING_DEL}
+PostDown = while ip6tables -t mangle -D OUTPUT -j CONNMARK --restore-mark 2>/dev/null; do :; done
+PostDown = while ip6tables -t mangle -D PREROUTING -j CONNMARK --restore-mark 2>/dev/null; do :; done"
+			fi
+		else
+			echo -e "${ORANGE}nf_conntrack is loaded but no proc interface was found; catch-all gateway rules and CONNMARK rules will be skipped.${NC}" >&2
+		fi
+	else
+		echo -e "${ORANGE}nf_conntrack is unavailable; catch-all gateway rules and CONNMARK rules will be skipped to preserve SSH access.${NC}" >&2
+	fi
+
+	IP6_GATEWAY_POSTUP=""
+	IP6_GATEWAY_POSTDOWN=""
+	if [[ -n ${SERVER_WG_IPV6:-} ]]; then
+		IP6_GATEWAY_POSTUP="PostUp = ip6tables -I FORWARD -i %i -j ACCEPT
+${CONNTRACK_IPV6_POSTUP}
+PostUp = ip -6 rule add from ${CLIENT_WG_IPV6} lookup main priority 80
+PostUp = ip -6 rule add fwmark 0x574702 lookup main priority 86
+PostUp = ip -6 rule add from ${WG_IPV6_NET} lookup 100 priority 100
+PostUp = ip -6 route add default via ${CLIENT_WG_IPV6} dev %i table 100
+PostUp = ip6tables -t nat -A POSTROUTING -o %i -j MASQUERADE"
+		IP6_GATEWAY_POSTDOWN="PostDown = while ip6tables -D FORWARD -i %i -j ACCEPT 2>/dev/null; do :; done
+${CONNTRACK_IPV6_POSTDOWN}
+PostDown = while ip -6 rule del from ${CLIENT_WG_IPV6} lookup main priority 80 2>/dev/null; do :; done
+PostDown = while ip -6 rule del fwmark 0x574702 lookup main priority 86 2>/dev/null; do :; done
+PostDown = while ip -6 rule del from ${WG_IPV6_NET} lookup 100 priority 100 2>/dev/null; do :; done
+PostDown = ip -6 route flush table 100 || true
+PostDown = while ip6tables -t nat -D POSTROUTING -o %i -j MASQUERADE 2>/dev/null; do :; done"
+	fi
+
 	RULES="Table = off
 FwMark = 0x574702
 PostUp = iptables -I INPUT -p udp --dport ${SERVER_PORT} -j ACCEPT
 PostUp = iptables -I FORWARD -i %i -j ACCEPT
-PostUp = ip6tables -I FORWARD -i %i -j ACCEPT
 PostUp = ip rule add from ${CLIENT_WG_IPV4} lookup main priority 80
-PostUp = ip rule add fwmark 0x574701 lookup main priority 85
 PostUp = ip rule add fwmark 0x574702 lookup main priority 86
+${CONNTRACK_IPV4_POSTUP}
 PostUp = ip rule add from ${WG_IPV4_NET} lookup 100 priority 100
-PostUp = ip rule add from all lookup 100 priority 105
 PostUp = ip route add default via ${CLIENT_WG_IPV4} dev %i table 100
-PostUp = iptables -t mangle -A PREROUTING -i ${SERVER_PUB_NIC} -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x574701
-PostUp = iptables -t mangle -A OUTPUT -j CONNMARK --restore-mark
-PostUp = iptables -t mangle -A PREROUTING -j CONNMARK --restore-mark
 PostUp = iptables -t nat -A POSTROUTING -o %i -j MASQUERADE
-PostUp = ip -6 rule add from ${CLIENT_WG_IPV6} lookup main priority 80
-PostUp = ip -6 rule add fwmark 0x574701 lookup main priority 85
-PostUp = ip -6 rule add fwmark 0x574702 lookup main priority 86
-PostUp = ip -6 rule add from ${WG_IPV6_NET} lookup 100 priority 100
-PostUp = ip -6 rule add from all lookup 100 priority 105
-PostUp = ip -6 route add default via ${CLIENT_WG_IPV6} dev %i table 100
-PostUp = ip6tables -t mangle -A PREROUTING -i ${SERVER_PUB_NIC} -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x574701
-PostUp = ip6tables -t mangle -A OUTPUT -j CONNMARK --restore-mark
-PostUp = ip6tables -t mangle -A PREROUTING -j CONNMARK --restore-mark
-PostUp = ip6tables -t nat -A POSTROUTING -o %i -j MASQUERADE
+${IP6_GATEWAY_POSTUP}
 PostDown = while iptables -D INPUT -p udp --dport ${SERVER_PORT} -j ACCEPT 2>/dev/null; do :; done
 PostDown = while iptables -D FORWARD -i %i -j ACCEPT 2>/dev/null; do :; done
-PostDown = while ip6tables -D FORWARD -i %i -j ACCEPT 2>/dev/null; do :; done
 PostDown = while ip rule del from ${CLIENT_WG_IPV4} lookup main priority 80 2>/dev/null; do :; done
-PostDown = while ip rule del fwmark 0x574701 lookup main priority 85 2>/dev/null; do :; done
 PostDown = while ip rule del fwmark 0x574702 lookup main priority 86 2>/dev/null; do :; done
+${CONNTRACK_IPV4_POSTDOWN}
 PostDown = while ip rule del from ${WG_IPV4_NET} lookup 100 priority 100 2>/dev/null; do :; done
-PostDown = while ip rule del from all lookup 100 priority 105 2>/dev/null; do :; done
 PostDown = ip route flush table 100 || true
-PostDown = while iptables -t mangle -D PREROUTING -i ${SERVER_PUB_NIC} -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x574701 2>/dev/null; do :; done
-PostDown = while iptables -t mangle -D OUTPUT -j CONNMARK --restore-mark 2>/dev/null; do :; done
-PostDown = while iptables -t mangle -D PREROUTING -j CONNMARK --restore-mark 2>/dev/null; do :; done
 PostDown = while iptables -t nat -D POSTROUTING -o %i -j MASQUERADE 2>/dev/null; do :; done
-PostDown = while ip -6 rule del from ${CLIENT_WG_IPV6} lookup main priority 80 2>/dev/null; do :; done
-PostDown = while ip -6 rule del fwmark 0x574701 lookup main priority 85 2>/dev/null; do :; done
-PostDown = while ip -6 rule del fwmark 0x574702 lookup main priority 86 2>/dev/null; do :; done
-PostDown = while ip -6 rule del from ${WG_IPV6_NET} lookup 100 priority 100 2>/dev/null; do :; done
-PostDown = while ip -6 rule del from all lookup 100 priority 105 2>/dev/null; do :; done
-PostDown = ip -6 route flush table 100 || true
-PostDown = while ip6tables -t mangle -D PREROUTING -i ${SERVER_PUB_NIC} -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x574701 2>/dev/null; do :; done
-PostDown = while ip6tables -t mangle -D OUTPUT -j CONNMARK --restore-mark 2>/dev/null; do :; done
-PostDown = while ip6tables -t mangle -D PREROUTING -j CONNMARK --restore-mark 2>/dev/null; do :; done
-PostDown = while ip6tables -t nat -D POSTROUTING -o %i -j MASQUERADE 2>/dev/null; do :; done"
+${IP6_GATEWAY_POSTDOWN}"
 
-	UPDATED_CONF=$(RULES="$RULES" awk '
-!inserted && (/^### (Client|Gateway)/ || /^\[Peer\]/) {
-    print ENVIRON["RULES"] "\n"
-    inserted = 1
-}
-{ print }
-END {
-    if (!inserted) print ENVIRON["RULES"]
-}
-' "/etc/wireguard/${SERVER_WG_NIC}.conf") && printf '%s\n' "$UPDATED_CONF" > "/etc/wireguard/${SERVER_WG_NIC}.conf"
+	insertRulesIntoWgConf "$RULES" "/etc/wireguard/${SERVER_WG_NIC}.conf" || {
+		echo -e "${RED}Could not update gateway rules.${NC}" >&2
+		wgStart
+		exit 1
+	}
 
 	wgStart
 
@@ -691,17 +779,12 @@ function revokeGateway() {
 
 	sed -i "/^### Gateway\$/,/^$/d" "/etc/wireguard/${SERVER_WG_NIC}.conf"
 	sed -i -E "${CONF_RULES_RE}" "/etc/wireguard/${SERVER_WG_NIC}.conf"
-	
-	UPDATED_CONF=$(RULES="$(defaultPostRules)" awk '
-!inserted && (/^### (Client|Gateway)/ || /^\[Peer\]/) {
-    print ENVIRON["RULES"] "\n"
-    inserted = 1
-}
-{ print }
-END {
-    if (!inserted) print ENVIRON["RULES"]
-}
-' "/etc/wireguard/${SERVER_WG_NIC}.conf") && printf '%s\n' "$UPDATED_CONF" > "/etc/wireguard/${SERVER_WG_NIC}.conf"
+
+	insertRulesIntoWgConf "$(defaultPostRules)" "/etc/wireguard/${SERVER_WG_NIC}.conf" || {
+		echo -e "${RED}Could not restore default rules.${NC}" >&2
+		wgStart
+		exit 1
+	}
 
 	wgStart
 
@@ -719,7 +802,7 @@ function uninstallWg() {
 	echo -e "${ORANGE}Please backup the /etc/wireguard directory if you want to keep your configuration files.\n${NC}"
 	read -rp "Do you really want to remove? [y/n]: " -e REMOVE
 	REMOVE=${REMOVE:-n}
-	if [[ $REMOVE == 'y' ]]; then
+	if [[ ${REMOVE,,} == 'y' ]]; then
 		checkOS
 
 		if [[ ${OS} == 'alpine' ]]; then
@@ -811,6 +894,9 @@ initialCheck
 # Check if WireGuard is already installed and load params
 if [[ -e /etc/wireguard/params ]]; then
 	source /etc/wireguard/params
+	if ! grep -q '^SERVER_PUB_NIC6=' /etc/wireguard/params; then
+		SERVER_PUB_NIC6="$SERVER_PUB_NIC"
+	fi
 	calcAdditionalParams
 	manageMenu
 else
