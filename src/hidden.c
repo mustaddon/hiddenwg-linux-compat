@@ -2,11 +2,23 @@
 #include "messages.h"
 #include "peerlookup.h"
 
+#include <linux/random.h>
+#include <linux/smp.h>
+#include <linux/timex.h>
 
-#define XOR_HEAD(skb, mask) ((u8 *)(skb))[0]=(((u8 *)(skb))[0]&0xF0)|((((u8 *)(skb))[0]^((u8 *)(mask))[3])&0x0F)
-#define MASK_HLEN(val, mask) ((val)^((u8 *)(mask))[7])
-#define SKB_HLEN(skb, qlen, mask) ((((u8 *)(skb))[0]&1) == 0 ? qlen : qlen + MASK_HLEN(((u8 *)(skb))[qlen], mask))
+DEFINE_PER_CPU(u64, fast_rng_state);
 
+void fast_rng_init(void)
+{
+	int cpu;
+	for_each_possible_cpu(cpu) {
+		u64 seed = 0;
+		get_random_bytes(&seed, sizeof(seed));
+		seed ^= (u64)get_cycles() ^ ((u64)(cpu + 1) * 0x9E3779B97F4A7C15ULL);
+		if (unlikely(seed == 0)) seed = 0xDEADBEEFCAFEBABEULL;
+		per_cpu(fast_rng_state, cpu) = seed;
+	}
+}
 
 static void xor_mac2(void *skb, size_t len, u32 zero, u32 *mask)
 {
@@ -50,216 +62,150 @@ static void xor_data(void *skb, u32 *mask)
     ptr[3] ^= zero^mask[3];
 }
 
+static void xor_head(struct quic_like *quic, u8 *mask)
+{
+    quic->flags = (quic->flags&0xF0)|((quic->flags^mask[3])&0x0F);
+    quic->noize ^= mask[7];
+}
+
 size_t prepare_skb_hidden(struct sk_buff *skb, struct wg_device *wg) 
 {
     int type;
-    size_t hlen = 0;
+    u8 hlen = 0;
+    struct quic_like *quic = (struct quic_like *)(skb->data);
 
     if (unlikely(!pskb_may_pull(skb, 32)))
         return ERROR_HIDDEN_LEN;
 
-    XOR_HEAD(skb->data, wg->static_identity.static_public);
-    
-    if (likely((((u8 *)(skb->data))[0] & 0x80) == 0))
+    xor_head(quic, wg->static_identity.static_public);
+
+    if (unlikely((quic->flags & 0xE0) != 0x40))
+        return ERROR_HIDDEN_LEN;
+
+    if (likely((quic->flags & 1) == 0))
     {
         type = MESSAGE_DATA;
 
-        if (unlikely(((u8 *)(skb->data))[0] & 1))
-        {
-            hlen = SKB_HLEN(skb->data, sizeof(struct QUIC_data), wg->static_identity.static_public);
-            if (unlikely(!pskb_may_pull(skb, hlen)))
-                return ERROR_HIDDEN_LEN;
-            skb_pull(skb, hlen);
-        }
-
         if (unlikely(!pskb_may_pull(skb, sizeof(struct message_data))))
             return ERROR_HIDDEN_LEN;
+
         xor_data(skb->data, (u32 *)wg->static_identity.static_public);
     }
     else
     {
-        if(((u8 *)(skb->data))[5] != 3)
-        {
-            hlen = SKB_HLEN(skb->data, sizeof(struct QUIC_init), wg->static_identity.static_public);
-            type = MESSAGE_HANDSHAKE_INITIATION;
-            if (unlikely(!pskb_may_pull(skb, hlen + sizeof(struct message_handshake_initiation))))
-                return ERROR_HIDDEN_LEN;
-            skb_pull(skb, hlen);
-            xor_init(skb->data, (u32 *)wg->static_identity.static_public);
-        }
-        else if(((u8 *)(skb->data))[9] != 0)
-        {
-            hlen = SKB_HLEN(skb->data, sizeof(struct QUIC_resp), wg->static_identity.static_public);
-            type = MESSAGE_HANDSHAKE_RESPONSE;
-            if (unlikely(!pskb_may_pull(skb, hlen + sizeof(struct message_handshake_response))))
-                return ERROR_HIDDEN_LEN;
-            skb_pull(skb, hlen);
-            xor_resp(skb->data, (u32 *)wg->static_identity.static_public);
-        }
-        else 
-        {
-            hlen = SKB_HLEN(skb->data, sizeof(struct QUIC_cook), wg->static_identity.static_public);
-            type = MESSAGE_HANDSHAKE_COOKIE;
-            if (unlikely(!pskb_may_pull(skb, hlen + sizeof(struct message_handshake_cookie))))
-                return ERROR_HIDDEN_LEN;
-            skb_pull(skb, hlen);
-            xor_cook(skb->data, (u32 *)wg->static_identity.static_public);
+        type = (quic->noize)>>6;
+        hlen = sizeof(struct quic_like) + ((quic->noize)&HIDDEN_NOIZE);
+
+        if (unlikely(!pskb_may_pull(skb, hlen)))
+            return ERROR_HIDDEN_LEN;
+
+        skb_pull(skb, hlen);
+
+        switch (type) {
+            case MESSAGE_HANDSHAKE_INITIATION:
+                if (unlikely(!pskb_may_pull(skb, sizeof(struct message_handshake_initiation))))
+                    return ERROR_HIDDEN_LEN;
+                xor_init(skb->data, (u32 *)wg->static_identity.static_public);
+                break;
+
+            case MESSAGE_HANDSHAKE_RESPONSE:
+                if (unlikely(!pskb_may_pull(skb, sizeof(struct message_handshake_response))))
+                    return ERROR_HIDDEN_LEN;
+                xor_resp(skb->data, (u32 *)wg->static_identity.static_public);
+                break;
+
+            case MESSAGE_HANDSHAKE_COOKIE:
+                if (unlikely(!pskb_may_pull(skb, sizeof(struct message_handshake_cookie))))
+                    return ERROR_HIDDEN_LEN;
+                xor_cook(skb->data, (u32 *)wg->static_identity.static_public);
+                break;
+            
+            case 0:
+                if (unlikely(!pskb_may_pull(skb, sizeof(struct message_data))))
+                    return ERROR_HIDDEN_LEN;
+                xor_data(skb->data, (u32 *)wg->static_identity.static_public);
+                type = MESSAGE_DATA;
+                break;
         }
     }
 
-    ((__le32 *)(skb->data))[0] = cpu_to_le32(type);
+    *(__le32 *)skb->data = cpu_to_le32(type);
 
     return hlen;
 }
 
-#define QUIC_START(flags) \
-    quic->flags = flags; \
-    quic->version = cpu_to_be32(1);
-
-#define QUIC_END(data, quic, hlen) \
-    quic->token_len = 0; \
-    quic->data_len = cpu_to_be16(0x4000 | (sizeof(*data)+hlen));
-
-#define QUIC_HLEN(quic, hlen, mask) \
-    if (hlen > 0) { \
-        if (hlen > 1) get_random_bytes((u8 *)quic+sizeof(*quic)+1, hlen-1); \
-        ((u8 *)quic)[sizeof(*quic)]=MASK_HLEN(hlen, mask); }
-
-static void add_quick_init(
-    struct message_handshake_initiation *data, 
-    struct QUIC_init *quic,
-    u8 flags,
-    size_t hlen,
-    u8 *mask)
-{
-    QUIC_START(flags);
-
-    quic->DCID_len = sizeof(quic->DCID);
-    get_random_bytes(quic->DCID, sizeof(quic->DCID));
-
-    quic->SCID_len = sizeof(quic->SCID);
-    memcpy(quic->SCID, &data->sender_index, sizeof(quic->SCID));
-
-    QUIC_END(data, quic, hlen);
-    QUIC_HLEN(quic, hlen, mask);
-}
-
-static void add_quick_resp(
-    struct message_handshake_response *data, 
-    struct QUIC_resp *quic,
-    u8 flags,
-    size_t hlen,
-    u8 *mask)
-{
-    QUIC_START(flags);
-
-    quic->DCID_len = sizeof(quic->DCID);
-    memcpy(quic->DCID, &data->receiver_index, sizeof(quic->DCID));
-
-    quic->SCID_len = sizeof(quic->SCID);
-    memcpy(quic->SCID, &data->sender_index, sizeof(quic->SCID));
-
-    QUIC_END(data, quic, hlen);
-    QUIC_HLEN(quic, hlen, mask);
-}
-
-static void add_quick_cook(
-    struct message_handshake_cookie *data, 
-    struct QUIC_cook *quic,
-    u8 flags,
-    size_t hlen,
-    u8 *mask)
-{
-    QUIC_START(flags);
-
-    quic->DCID_len = sizeof(quic->DCID);
-    memcpy(quic->DCID, &data->receiver_index, sizeof(quic->DCID));
-
-    quic->SCID_len = 0;
-
-    QUIC_END(data, quic, hlen);
-    QUIC_HLEN(quic, hlen, mask);
-}
 
 void skb_push_hidden_handshake(void *skb, void *buffer, struct wg_peer *peer)
 {
-    u8 *quic;
-    u8 type = ((u8 *)buffer)[0];
-    u8 flags;
-    size_t hlen;
+    struct quic_like *quic;
+    u8 hlen;
+    u8 type = *(u8 *)buffer;
+    u64 r = fast_rand_u64();
     
-    get_random_bytes(buffer, sizeof(u32));
-    hlen = ((u8 *)buffer)[0]&HIDDEN_NOIZE;
-    flags = (hlen>0 ? 0xC1 : 0xC0) | (((u8 *)buffer)[1]&0x0E);
-    
+    *(u32 *)buffer = (u32)(r >> 32);
+    hlen = (u8)(r & HIDDEN_NOIZE);
+    quic = (struct quic_like *)skb_push(skb, sizeof(struct quic_like) + hlen);
+    if (hlen > 0) fast_rand_bytes(((u8 *)quic)+sizeof(struct quic_like), hlen);
+    quic->flags = ((r >> 16) & 0x1E) | 0x41;
+    quic->noize = (type << 6) | hlen;
+
     switch (type) {
         case MESSAGE_HANDSHAKE_INITIATION:
-            quic = (u8 *)skb_push(skb, sizeof(struct QUIC_init) + hlen);
-            add_quick_init(
-                (struct message_handshake_initiation *)buffer,
-                (struct QUIC_init *)quic, 
-                flags, hlen, peer->handshake.remote_static);
             xor_init(buffer, (u32 *)peer->handshake.remote_static);
             break;
 
         case MESSAGE_HANDSHAKE_RESPONSE:
-            quic = (u8 *)skb_push(skb, sizeof(struct QUIC_resp) + hlen);
-            add_quick_resp(
-                (struct message_handshake_response *)buffer,
-                (struct QUIC_resp *)quic, 
-                flags, hlen, peer->handshake.remote_static);
             xor_resp(buffer, (u32 *)peer->handshake.remote_static);
             break;
 
         case MESSAGE_HANDSHAKE_COOKIE:
-            quic = (u8 *)skb_push(skb, sizeof(struct QUIC_cook) + hlen);
-            add_quick_cook(
-                (struct message_handshake_cookie *)buffer,
-                (struct QUIC_cook *)quic, 
-                flags, hlen, peer->handshake.remote_static);
             xor_cook(buffer, (u32 *)peer->handshake.remote_static);
             break;
     }
 
-    XOR_HEAD(quic, peer->handshake.remote_static);
+    xor_head(quic, peer->handshake.remote_static);
 }
 
-void skb_push_hidden_handshake_cookie(void *skb, void *buffer, struct wg_device *wg)
+bool skb_push_hidden_handshake_cookie(void *skb, void *buffer, struct wg_device *wg)
 {
     struct wg_peer *peer = NULL;
 
 	if (unlikely(!wg_index_hashtable_lookup(wg->index_hashtable,
             INDEX_HASHTABLE_HANDSHAKE | INDEX_HASHTABLE_KEYPAIR,
             ((struct message_handshake_cookie *)buffer)->receiver_index, &peer)))
-		return;
+		return false;
     
     skb_push_hidden_handshake(skb, buffer, peer);
+    wg_peer_put(peer);
+    return true;
 }
 
-void skb_push_hidden_data(struct sk_buff *skb, struct wg_peer *peer, bool is_keepalive)
+void skb_push_hidden_data(struct sk_buff *skb, struct wg_peer *peer, unsigned int data_len)
 {
     u8 *buffer = (u8 *)(skb->data);
-    u8 *quic = buffer;
+    struct quic_like *quic = (struct quic_like *)buffer;
     u8 hlen;
+    u64 r;
 
     if (unlikely(!pskb_may_pull(skb, sizeof(struct message_data))))
         return;
 
-    if (likely(!is_keepalive)) 
+    r = fast_rand_u64();
+    *(u32 *)buffer = (u32)(r >> 32);
+    
+    if (data_len > 896) 
     {
-        quic[0] = (((u8)ktime_get_coarse_boottime_ns())&0x1E) | 0x40;
+        quic->flags = (*(u32 *)buffer & 0x1E) | 0x40;
     }
     else
     {
-        hlen = (((u32 *)buffer)[0] = ktime_get_coarse_boottime_ns())&HIDDEN_NOIZE;
-        if(!hlen) hlen = 1;
-        quic = (u8 *)skb_push(skb, sizeof(struct QUIC_data)+hlen);
-        if (hlen > 1) get_random_bytes(quic+sizeof(struct QUIC_data)+1, hlen-1);
-        quic[sizeof(struct QUIC_data)] = MASK_HLEN(hlen, peer->handshake.remote_static);
-        quic[0] = (((u32 *)buffer)[0]&0x1E) | 0x41;
+        hlen = (u8)(r & HIDDEN_NOIZE);
+        quic = (struct quic_like *)skb_push(skb, sizeof(struct quic_like)+hlen);
+        if (hlen > 0) fast_rand_bytes(((u8 *)quic)+sizeof(struct quic_like), hlen);
+        quic->flags = ((r >> 16) & 0x1E) | 0x41;
+        quic->noize = hlen;
     }
 
-    memcpy(&quic[1], &((struct message_data *)buffer)->key_idx, 3);
     xor_data(buffer, (u32 *)peer->handshake.remote_static);
-    XOR_HEAD(quic, peer->handshake.remote_static);
+    xor_head(quic, peer->handshake.remote_static);
 }

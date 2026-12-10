@@ -117,9 +117,10 @@ enum message_alignments {
 	MESSAGE_MINIMUM_LENGTH = message_data_len(0)
 };
 
+#define HIDDEN_HEADER_LEN 65
 #define SKB_HEADER_LEN                                       \
 	(max(sizeof(struct iphdr), sizeof(struct ipv6hdr)) + \
-	 sizeof(struct udphdr) + NET_SKB_PAD)
+	 sizeof(struct udphdr) + NET_SKB_PAD + HIDDEN_HEADER_LEN)
 #define DATA_PACKET_HEAD_ROOM \
 	ALIGN(sizeof(struct message_data) + SKB_HEADER_LEN, 4)
 
