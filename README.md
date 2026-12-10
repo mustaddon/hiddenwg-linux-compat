@@ -28,13 +28,15 @@ sudo bash wg-server.sh
 ### 3) Install a client configuration
 
 ```bash
-sudo bash scripts/install-client.sh /path/to/client.conf
+wget --no-cache -O wg-client.sh https://raw.githubusercontent.com/mustaddon/hiddenwg-linux-compat/refs/heads/master/scripts/install-client.sh
+sudo bash wg-client.sh /path/to/client.conf
 ```
 
 The same script also accepts the configuration as text:
 
 ```bash
-sudo bash scripts/install-client.sh '[Interface]
+wget --no-cache -O wg-client.sh https://raw.githubusercontent.com/mustaddon/hiddenwg-linux-compat/refs/heads/master/scripts/install-client.sh
+sudo bash wg-client.sh '[Interface]
 PrivateKey = ...
 Address = 10.0.0.2/32
 

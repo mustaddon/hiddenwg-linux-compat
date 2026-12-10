@@ -766,7 +766,16 @@ ${IP6_GATEWAY_POSTDOWN}"
 
 	wgStart
 
-	echo -e "${GREEN}Your gateway peer config file is in ${HOME_DIR}/${SERVER_WG_NIC}-gateway-peer.conf${NC}"
+	GW_CONF_FILE="${HOME_DIR}/${SERVER_WG_NIC}-gateway-peer.conf"
+	GW_CONF_ESCAPED=$(sed "s/'/'\\\\''/g" "${GW_CONF_FILE}")
+
+	echo ""
+	echo -e "${GREEN}Your gateway peer config file is in ${GW_CONF_FILE}${NC}"
+	echo ""
+	echo -e "${ORANGE}Run these commands on your gateway server:${NC}"
+	echo ""
+	printf "wget --no-cache -O wg-client.sh https://raw.githubusercontent.com/mustaddon/hiddenwg-linux-compat/refs/heads/master/scripts/install-client.sh && sudo bash wg-client.sh '%s'\n" "${GW_CONF_ESCAPED}"
+	echo ""
 }
 
 function revokeGateway() {
