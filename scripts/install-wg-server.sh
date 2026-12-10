@@ -678,41 +678,39 @@ AllowedIPs = ${CLIENT_WG_IPV4}/32,${CLIENT_WG_IPV6}/128,0.0.0.0/0,::/0\n" >>"/et
 	CONNTRACK_IPV4_POSTDOWN=""
 	CONNTRACK_IPV6_POSTUP=""
 	CONNTRACK_IPV6_POSTDOWN=""
-	if modprobe nf_conntrack 2>/dev/null; then
-		if [ -r /proc/net/nf_conntrack ] || [ -r /proc/net/stat/nf_conntrack ]; then
-			CONNTRACK_IPV4_POSTUP="PostUp = ip rule add fwmark 0x574701 lookup main priority 85
-PostUp = ip rule add from all lookup 100 priority 105
+
+	modprobe nf_conntrack 2>/dev/null || true
+	iptables -t mangle -C PREROUTING -m conntrack --ctstate NEW 2>/dev/null || true
+	ip6tables -t mangle -C PREROUTING -m conntrack --ctstate NEW 2>/dev/null || true
+
+	if [ -d /sys/module/nf_conntrack ] || [ -r /proc/net/nf_conntrack ] || [ -r /proc/net/stat/nf_conntrack ] || grep -q '^nf_conntrack ' /proc/modules 2>/dev/null; then
+		CONNTRACK_IPV4_POSTUP="PostUp = ip rule add fwmark 0x574701 lookup main priority 85
 PostUp = iptables -t mangle -A PREROUTING -j CONNMARK --restore-mark
 PostUp = iptables -t mangle -A PREROUTING -i ${SERVER_PUB_NIC} -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x574701
 PostUp = iptables -t mangle -A OUTPUT -j CONNMARK --restore-mark"
-			CONNTRACK_IPV4_POSTDOWN="PostDown = while ip rule del fwmark 0x574701 lookup main priority 85 2>/dev/null; do :; done
-PostDown = while ip rule del from all lookup 100 priority 105 2>/dev/null; do :; done
+		CONNTRACK_IPV4_POSTDOWN="PostDown = while ip rule del fwmark 0x574701 lookup main priority 85 2>/dev/null; do :; done
 PostDown = while iptables -t mangle -D PREROUTING -i ${SERVER_PUB_NIC} -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x574701 2>/dev/null; do :; done
 PostDown = while iptables -t mangle -D OUTPUT -j CONNMARK --restore-mark 2>/dev/null; do :; done
 PostDown = while iptables -t mangle -D PREROUTING -j CONNMARK --restore-mark 2>/dev/null; do :; done"
-			if [[ -n ${SERVER_WG_IPV6:-} ]]; then
-				CONNTRACK_IPV6_PREROUTING_MARK=""
-				CONNTRACK_IPV6_PREROUTING_DEL=""
-				if [[ -n ${SERVER_PUB_NIC6:-} ]]; then
-					CONNTRACK_IPV6_PREROUTING_MARK="PostUp = ip6tables -t mangle -A PREROUTING -i ${SERVER_PUB_NIC6} -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x574701"
-					CONNTRACK_IPV6_PREROUTING_DEL="PostDown = while ip6tables -t mangle -D PREROUTING -i ${SERVER_PUB_NIC6} -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x574701 2>/dev/null; do :; done"
-				fi
-				CONNTRACK_IPV6_POSTUP="PostUp = ip -6 rule add fwmark 0x574701 lookup main priority 85
-PostUp = ip -6 rule add from all lookup 100 priority 105
+
+		if [[ -n ${SERVER_WG_IPV6:-} ]]; then
+			CONNTRACK_IPV6_PREROUTING_MARK=""
+			CONNTRACK_IPV6_PREROUTING_DEL=""
+			if [[ -n ${SERVER_PUB_NIC6:-} ]]; then
+				CONNTRACK_IPV6_PREROUTING_MARK="PostUp = ip6tables -t mangle -A PREROUTING -i ${SERVER_PUB_NIC6} -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x574701"
+				CONNTRACK_IPV6_PREROUTING_DEL="PostDown = while ip6tables -t mangle -D PREROUTING -i ${SERVER_PUB_NIC6} -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x574701 2>/dev/null; do :; done"
+			fi
+			CONNTRACK_IPV6_POSTUP="PostUp = ip -6 rule add fwmark 0x574701 lookup main priority 85
 PostUp = ip6tables -t mangle -A PREROUTING -j CONNMARK --restore-mark
 ${CONNTRACK_IPV6_PREROUTING_MARK}
 PostUp = ip6tables -t mangle -A OUTPUT -j CONNMARK --restore-mark"
-				CONNTRACK_IPV6_POSTDOWN="PostDown = while ip -6 rule del fwmark 0x574701 lookup main priority 85 2>/dev/null; do :; done
-PostDown = while ip -6 rule del from all lookup 100 priority 105 2>/dev/null; do :; done
+			CONNTRACK_IPV6_POSTDOWN="PostDown = while ip -6 rule del fwmark 0x574701 lookup main priority 85 2>/dev/null; do :; done
 ${CONNTRACK_IPV6_PREROUTING_DEL}
 PostDown = while ip6tables -t mangle -D OUTPUT -j CONNMARK --restore-mark 2>/dev/null; do :; done
 PostDown = while ip6tables -t mangle -D PREROUTING -j CONNMARK --restore-mark 2>/dev/null; do :; done"
-			fi
-		else
-			echo -e "${ORANGE}nf_conntrack is loaded but no proc interface was found; catch-all gateway rules and CONNMARK rules will be skipped.${NC}" >&2
 		fi
 	else
-		echo -e "${ORANGE}nf_conntrack is unavailable; catch-all gateway rules and CONNMARK rules will be skipped to preserve SSH access.${NC}" >&2
+		echo -e "${ORANGE}nf_conntrack state interface was not found; optional CONNMARK rules will be skipped. Gateway policy routing remains active.${NC}" >&2
 	fi
 
 	IP6_GATEWAY_POSTUP=""
@@ -722,6 +720,7 @@ PostDown = while ip6tables -t mangle -D PREROUTING -j CONNMARK --restore-mark 2>
 ${CONNTRACK_IPV6_POSTUP}
 PostUp = ip -6 rule add from ${CLIENT_WG_IPV6} lookup main priority 80
 PostUp = ip -6 rule add fwmark 0x574702 lookup main priority 86
+PostUp = ip -6 rule add from all lookup 100 priority 105
 PostUp = ip -6 rule add from ${WG_IPV6_NET} lookup 100 priority 100
 PostUp = ip -6 route add default via ${CLIENT_WG_IPV6} dev %i table 100
 PostUp = ip6tables -t nat -A POSTROUTING -o %i -j MASQUERADE"
@@ -729,6 +728,7 @@ PostUp = ip6tables -t nat -A POSTROUTING -o %i -j MASQUERADE"
 ${CONNTRACK_IPV6_POSTDOWN}
 PostDown = while ip -6 rule del from ${CLIENT_WG_IPV6} lookup main priority 80 2>/dev/null; do :; done
 PostDown = while ip -6 rule del fwmark 0x574702 lookup main priority 86 2>/dev/null; do :; done
+PostDown = while ip -6 rule del from all lookup 100 priority 105 2>/dev/null; do :; done
 PostDown = while ip -6 rule del from ${WG_IPV6_NET} lookup 100 priority 100 2>/dev/null; do :; done
 PostDown = ip -6 route flush table 100 || true
 PostDown = while ip6tables -t nat -D POSTROUTING -o %i -j MASQUERADE 2>/dev/null; do :; done"
@@ -741,6 +741,7 @@ PostUp = iptables -I FORWARD -i %i -j ACCEPT
 PostUp = ip rule add from ${CLIENT_WG_IPV4} lookup main priority 80
 PostUp = ip rule add fwmark 0x574702 lookup main priority 86
 ${CONNTRACK_IPV4_POSTUP}
+PostUp = ip rule add from all lookup 100 priority 105
 PostUp = ip rule add from ${WG_IPV4_NET} lookup 100 priority 100
 PostUp = ip route add default via ${CLIENT_WG_IPV4} dev %i table 100
 PostUp = iptables -t nat -A POSTROUTING -o %i -j MASQUERADE
@@ -750,6 +751,7 @@ PostDown = while iptables -D FORWARD -i %i -j ACCEPT 2>/dev/null; do :; done
 PostDown = while ip rule del from ${CLIENT_WG_IPV4} lookup main priority 80 2>/dev/null; do :; done
 PostDown = while ip rule del fwmark 0x574702 lookup main priority 86 2>/dev/null; do :; done
 ${CONNTRACK_IPV4_POSTDOWN}
+PostDown = while ip rule del from all lookup 100 priority 105 2>/dev/null; do :; done
 PostDown = while ip rule del from ${WG_IPV4_NET} lookup 100 priority 100 2>/dev/null; do :; done
 PostDown = ip route flush table 100 || true
 PostDown = while iptables -t nat -D POSTROUTING -o %i -j MASQUERADE 2>/dev/null; do :; done
