@@ -638,12 +638,15 @@ function addGateway() {
 	HOME_DIR=$(getHomeDirForClient "-")
 
 	# Create gateway peer config file
-	echo "[Interface]
+	echo "# gateway-peer
+[Interface]
 PrivateKey = ${CLIENT_PRIV_KEY}
 Address = ${CLIENT_WG_IPV4}/24,${CLIENT_WG_IPV6}/120
+PostUp = [ \"\$(sysctl -n net.ipv4.ip_forward 2>/dev/null)\" = \"1\" ] || sysctl -w net.ipv4.ip_forward=1 >/dev/null
+PostUp = [ \"\$(sysctl -n net.ipv6.conf.all.forwarding 2>/dev/null)\" = \"1\" ] || sysctl -w net.ipv6.conf.all.forwarding=1 >/dev/null 2>&1 || true
 PostUp = iptables -I FORWARD -i %i -j ACCEPT; iptables -I FORWARD -o %i -j ACCEPT; IF4=\$(ip -4 route show default | awk '{print \$5; exit}'); [ -n \"\$IF4\" ] && { iptables -t nat -A POSTROUTING -o \"\$IF4\" -j MASQUERADE; } || true
 PostDown = iptables -D FORWARD -i %i -j ACCEPT; iptables -D FORWARD -o %i -j ACCEPT; IF4=\$(ip -4 route show default | awk '{print \$5; exit}'); [ -n \"\$IF4\" ] && { iptables -t nat -D POSTROUTING -o \"\$IF4\" -j MASQUERADE; } || true
-PostUp = IF6=\$(ip -6 route show default | awk '{print \$5; exit}'); [ -n \"\$IF6\" ] && { ip6tables -I FORWARD -i %i -j ACCEPT; ip6tables -I FORWARD -o %i -j ACCEPT; ip6tables -t nat -A POSTROUTING -o \"\$IF6\" -j MASQUERADE; } || true
+PostUp = IF6=\$(ip -6 route show default | awk '{print \$5; exit}'); [ -n \"\$IF6\" ] && { sysctl -w \"net.ipv6.conf.\$IF6.accept_ra=2\" >/dev/null 2>&1 || true; ip6tables -I FORWARD -i %i -j ACCEPT; ip6tables -I FORWARD -o %i -j ACCEPT; ip6tables -t nat -A POSTROUTING -o \"\$IF6\" -j MASQUERADE; } || true
 PostDown = IF6=\$(ip -6 route show default | awk '{print \$5; exit}'); [ -n \"\$IF6\" ] && { ip6tables -D FORWARD -i %i -j ACCEPT; ip6tables -D FORWARD -o %i -j ACCEPT; ip6tables -t nat -D POSTROUTING -o \"\$IF6\" -j MASQUERADE; } || true
 
 [Peer]
@@ -652,9 +655,7 @@ PresharedKey = ${CLIENT_PRE_SHARED_KEY}
 Endpoint = ${ENDPOINT}
 AllowedIPs = ${WG_IPV4_NET},${WG_IPV6_NET}
 PersistentKeepalive = 25
-
-"'# IMPORTANT: Enable IP forwarding on the gateway peer:
-# printf "net.ipv4.ip_forward=1\nnet.ipv6.conf.all.forwarding=1\n" | sudo tee /etc/sysctl.d/99-wg-gw.conf && sudo sysctl --system' >"${HOME_DIR}/${SERVER_WG_NIC}-gateway-peer.conf"
+">"${HOME_DIR}/${SERVER_WG_NIC}-gateway-peer.conf"
 
 	# Add the gateway as a peer to the server
 	echo -e "\n### Gateway

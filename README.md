@@ -7,7 +7,7 @@ This repository is a [fork](https://github.com/WireGuard/wireguard-linux-compat/
 ### 1) Install the module
 
 ```bash
-wget --no-cache -O hwg-module.sh https://raw.githubusercontent.com/mustaddon/hiddenwg-linux-compat/refs/heads/master/scripts/install-hwg-module.sh
+wget --no-cache -O hwg-module.sh https://raw.githubusercontent.com/mustaddon/hiddenwg-linux-compat/refs/heads/master/scripts/install-module.sh
 sudo bash hwg-module.sh 
 ```
 
@@ -18,12 +18,33 @@ sudo bash hwg-module.sh
 ### 2) Set up the server
 
 ```bash
-wget --no-cache -O wg-server.sh https://raw.githubusercontent.com/mustaddon/hiddenwg-linux-compat/refs/heads/master/scripts/install-wg-server.sh
+wget --no-cache -O wg-server.sh https://raw.githubusercontent.com/mustaddon/hiddenwg-linux-compat/refs/heads/master/scripts/install-server.sh
 sudo bash wg-server.sh 
 ```
 
 > [!NOTE]
 > You can rerun the server script later to add new users, list existing ones, revoke access, or uninstall the setup.
+
+### 3) Install a client configuration
+
+```bash
+sudo bash scripts/install-client.sh /path/to/client.conf
+```
+
+The same script also accepts the configuration as text:
+
+```bash
+sudo bash scripts/install-client.sh '[Interface]
+PrivateKey = ...
+Address = 10.0.0.2/32
+
+[Peer]
+PublicKey = ...
+Endpoint = server.example.com:443
+AllowedIPs = 0.0.0.0/0,::/0'
+```
+
+The script prompts for an interface name. When an interface already exists, it offers Replace, Remove, or Cancel. New and replaced interfaces are started immediately; the script separately asks whether to enable automatic startup.
 
 ## Building from source
 
