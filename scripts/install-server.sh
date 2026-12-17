@@ -638,8 +638,7 @@ function addGateway() {
 	HOME_DIR=$(getHomeDirForClient "-")
 
 	# Create gateway peer config file
-	echo "# gateway-peer
-[Interface]
+	echo "[Interface]
 PrivateKey = ${CLIENT_PRIV_KEY}
 Address = ${CLIENT_WG_IPV4}/24,${CLIENT_WG_IPV6}/120
 PostUp = [ \"\$(sysctl -n net.ipv4.ip_forward 2>/dev/null)\" = \"1\" ] || sysctl -w net.ipv4.ip_forward=1 >/dev/null
@@ -770,12 +769,13 @@ ${IP6_GATEWAY_POSTDOWN}"
 	GW_CONF_ESCAPED=$(sed "s/'/'\\\\''/g" "${GW_CONF_FILE}")
 
 	echo ""
-	echo -e "${GREEN}Your gateway peer config file is in ${GW_CONF_FILE}${NC}"
-	echo ""
 	echo -e "${ORANGE}Run these commands on your gateway server:${NC}"
 	echo ""
 	printf "wget --no-cache -O wg-client.sh https://raw.githubusercontent.com/mustaddon/hiddenwg-linux-compat/refs/heads/master/scripts/install-client.sh && sudo bash wg-client.sh '%s'\n" "${GW_CONF_ESCAPED}"
 	echo ""
+	echo -e "${ORANGE}Run the commands above on your gateway server.${NC}"
+	echo ""
+	echo -e "${GREEN}Your gateway peer config file is in ${GW_CONF_FILE}${NC}"
 }
 
 function revokeGateway() {

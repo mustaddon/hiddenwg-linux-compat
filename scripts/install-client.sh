@@ -10,16 +10,87 @@ NC='\033[0m'
 usage() {
     cat <<'EOF'
 Usage:
+  sudo bash install-client.sh [OPTIONS] <config-file | interface-name | - | config-text>
+
+Options:
+  -n, --name <iface>      Interface name (1-15 chars: a-z, A-Z, 0-9, _, -)
+  -a, --autostart <y|n>   Enable or disable automatic startup without prompt
+  -f, --force             Replace existing config without prompt
+  -h, --help              Show this help message
+
+Examples:
   sudo bash install-client.sh /path/to/client.conf
   sudo bash install-client.sh wg0
-  sudo bash install-client.sh '[Interface]
-PrivateKey = ...
-Address = ...
-
-[Peer]
-...'
+  sudo bash install-client.sh - < /path/to/client.conf
+  curl -fsSL <URL> | sudo bash -s -- /path/to/client.conf
+  sudo bash install-client.sh -n wg-home -a y -f /path/to/client.conf
 EOF
 }
+
+OPT_NAME=""
+OPT_AUTOSTART=""
+OPT_FORCE=false
+POSITIONAL_ARGS=()
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        -n|--name)
+            if [ "$#" -lt 2 ]; then
+                echo -e "${RED}Option $1 requires an argument.${NC}" >&2
+                exit 1
+            fi
+            OPT_NAME="$2"
+            shift 2
+            ;;
+        --name=*)
+            OPT_NAME="${1#*=}"
+            shift
+            ;;
+        -a|--autostart)
+            if [ "$#" -lt 2 ]; then
+                echo -e "${RED}Option $1 requires an argument.${NC}" >&2
+                exit 1
+            fi
+            OPT_AUTOSTART="$2"
+            shift 2
+            ;;
+        --autostart=*)
+            OPT_AUTOSTART="${1#*=}"
+            shift
+            ;;
+        -f|--force)
+            OPT_FORCE=true
+            shift
+            ;;
+        --)
+            shift
+            while [ "$#" -gt 0 ]; do
+                POSITIONAL_ARGS+=("$1")
+                shift
+            done
+            ;;
+        -*)
+            if [ "$1" = "-" ]; then
+                POSITIONAL_ARGS+=("$1")
+                shift
+            else
+                echo -e "${RED}Unknown option: $1${NC}" >&2
+                usage >&2
+                exit 1
+            fi
+            ;;
+        *)
+            POSITIONAL_ARGS+=("$1")
+            shift
+            ;;
+    esac
+done
+
+set -- "${POSITIONAL_ARGS[@]}"
 
 if [ "${EUID}" -ne 0 ]; then
     echo -e "${RED}Run this script as root or with sudo.${NC}" >&2
@@ -33,16 +104,84 @@ if [ "$#" -lt 1 ]; then
     exit 1
 fi
 
+if [ -n "$OPT_NAME" ]; then
+    OPT_NAME="${OPT_NAME%.conf}"
+    if [[ ! "$OPT_NAME" =~ ^[a-zA-Z0-9_-]+$ || ${#OPT_NAME} -gt 15 ]]; then
+        echo -e "${RED}Invalid --name: use 1–15 letters, digits, underscores or dashes.${NC}" >&2
+        exit 1
+    fi
+fi
+
+if [ -n "$OPT_AUTOSTART" ]; then
+    OPT_AUTOSTART="$(printf '%s' "$OPT_AUTOSTART" | tr '[:upper:]' '[:lower:]')"
+    if [[ "$OPT_AUTOSTART" != "y" && "$OPT_AUTOSTART" != "yes" && "$OPT_AUTOSTART" != "n" && "$OPT_AUTOSTART" != "no" ]]; then
+        echo -e "${RED}Invalid --autostart value: use y or n.${NC}" >&2
+        exit 1
+    fi
+fi
+
 OS="unknown"
+KERNEL_NAME="$(uname -s 2>/dev/null || echo unknown)"
 
 if [ -r /etc/os-release ]; then
     . /etc/os-release
     OS="${ID:-unknown}"
-elif [ "$(uname -s 2>/dev/null)" = "Darwin" ]; then
+elif [ "$KERNEL_NAME" = "Darwin" ]; then
     OS="macos"
-elif [ "$(uname -s 2>/dev/null)" = "FreeBSD" ]; then
+elif [ "$KERNEL_NAME" = "FreeBSD" ]; then
     OS="freebsd"
 fi
+
+prompt_read() {
+    local __var_name="$1"
+    shift
+    local __val=""
+
+    if [ ! -t 0 ]; then
+        if [ -r /dev/tty ]; then
+            read "$@" __val < /dev/tty || return 1
+        else
+            echo -e "${RED}Interactive input required, but no TTY is available. Use --name, --autostart, and --force.${NC}" >&2
+            return 1
+        fi
+    else
+        read "$@" __val || return 1
+    fi
+
+    printf -v "$__var_name" '%s' "$__val"
+}
+
+configure_apparmor_wg_quick() {
+    if [ "$KERNEL_NAME" != "Linux" ]; then
+        return 0
+    fi
+
+    if [ -f /etc/apparmor.d/wg-quick ]; then
+        mkdir -p /etc/apparmor.d/force-complain
+        ln -sf /etc/apparmor.d/wg-quick /etc/apparmor.d/force-complain/wg-quick
+        if command -v apparmor_parser >/dev/null 2>&1; then
+            apparmor_parser -r -C /etc/apparmor.d/wg-quick 2>/dev/null || true
+        fi
+    fi
+}
+
+cleanup_apparmor_wg_quick() {
+    if [ "$KERNEL_NAME" != "Linux" ]; then
+        return 0
+    fi
+
+    if [ -L /etc/apparmor.d/force-complain/wg-quick ]; then
+        shopt -s nullglob
+        local remaining_confs=("$CONFIG_DIR"/*.conf)
+        shopt -u nullglob
+        if [ "${#remaining_confs[@]}" -eq 0 ]; then
+            rm -f -- /etc/apparmor.d/force-complain/wg-quick
+            if command -v apparmor_parser >/dev/null 2>&1 && [ -f /etc/apparmor.d/wg-quick ]; then
+                apparmor_parser -r /etc/apparmor.d/wg-quick 2>/dev/null || true
+            fi
+        fi
+    fi
+}
 
 install_wg_tools() {
     if command -v wg-quick >/dev/null 2>&1 && command -v wg >/dev/null 2>&1; then
@@ -50,7 +189,7 @@ install_wg_tools() {
     fi
 
     case "$OS" in
-        ubuntu|debian|raspbian)
+        ubuntu|debian|raspbian|linuxmint|pop)
             apt-get update
             apt-get install -y wireguard-tools iptables
             if ! command -v resolvectl >/dev/null 2>&1; then
@@ -59,14 +198,22 @@ install_wg_tools() {
             ;;
         fedora)
             dnf install -y wireguard-tools
+            if ! command -v resolvectl >/dev/null 2>&1 && ! command -v resolvconf >/dev/null 2>&1; then
+                dnf install -y openresolv || true
+            fi
             ;;
         centos|rhel|rocky|almalinux)
-            if command -v dnf >/dev/null 2>&1; then dnf install -y wireguard-tools iptables
-            else yum install -y wireguard-tools iptables
+            if command -v dnf >/dev/null 2>&1; then
+                dnf install -y wireguard-tools iptables
+            else
+                yum install -y wireguard-tools iptables
             fi
             ;;
         arch|manjaro|endeavouros)
             pacman -S --needed --noconfirm wireguard-tools
+            if ! command -v resolvectl >/dev/null 2>&1 && ! command -v resolvconf >/dev/null 2>&1; then
+                pacman -S --needed --noconfirm openresolv || true
+            fi
             ;;
         alpine)
             apk add wireguard-tools wireguard-tools-openrc
@@ -129,8 +276,10 @@ disable_interface_autostart() {
         rm -f -- "/etc/init.d/wg-quick.$interface" 2>/dev/null || true
     elif command -v freebsd-version >/dev/null 2>&1 && command -v sysrc >/dev/null 2>&1; then
         sysrc -x "wireguard_interfaces+=${interface}" >/dev/null 2>&1 || true
-    elif [ "$(uname -s 2>/dev/null)" = "Darwin" ] && command -v launchctl >/dev/null 2>&1; then
-        launchctl disable "system/com.hiddenwg.$interface" >/dev/null 2>&1 || true
+    elif [ "$OS" = "macos" ] && command -v launchctl >/dev/null 2>&1; then
+        launchctl bootout "system/com.wireguard.$interface" >/dev/null 2>&1 || true
+        launchctl disable "system/com.wireguard.$interface" >/dev/null 2>&1 || true
+        rm -f -- "/Library/LaunchDaemons/com.wireguard.$interface.plist" 2>/dev/null || true
     fi
 }
 
@@ -144,6 +293,42 @@ enable_interface_autostart() {
         rc-update add "wg-quick.$interface" >/dev/null 2>&1
     elif command -v freebsd-version >/dev/null 2>&1 && command -v sysrc >/dev/null 2>&1; then
         sysrc "wireguard_interfaces+=${interface}" >/dev/null 2>&1
+    elif [ "$OS" = "macos" ]; then
+        local wg_quick_bin
+        local plist_path="/Library/LaunchDaemons/com.wireguard.$interface.plist"
+        wg_quick_bin="$(command -v wg-quick)"
+        cat > "$plist_path" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.wireguard.$interface</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+    <key>ProgramArguments</key>
+    <array>
+        <string>$wg_quick_bin</string>
+        <string>up</string>
+        <string>$interface</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <false/>
+</dict>
+</plist>
+EOF
+        chmod 644 "$plist_path"
+        chown root:wheel "$plist_path" 2>/dev/null || true
+        if command -v launchctl >/dev/null 2>&1; then
+            launchctl enable "system/com.wireguard.$interface" >/dev/null 2>&1 || true
+            launchctl bootout "system/com.wireguard.$interface" >/dev/null 2>&1 || true
+            launchctl bootstrap system "$plist_path" >/dev/null 2>&1 || true
+        fi
     else
         return 1
     fi
@@ -158,6 +343,8 @@ interface_autostart_enabled() {
         rc-update show 2>/dev/null | grep -Eq "(^|[[:space:]])wg-quick\\.$interface([[:space:]]|$)"
     elif command -v freebsd-version >/dev/null 2>&1 && command -v sysrc >/dev/null 2>&1; then
         sysrc -n wireguard_interfaces 2>/dev/null | tr ' ' '\n' | grep -Fxq "$interface"
+    elif [ "$OS" = "macos" ]; then
+        [ -f "/Library/LaunchDaemons/com.wireguard.$interface.plist" ]
     else
         return 1
     fi
@@ -171,88 +358,35 @@ remove_interface() {
         wg-quick down "$interface" >/dev/null 2>&1 || wg-quick down "$target" >/dev/null 2>&1 || true
     fi
 
-    if [ -f "$target" ] && is_gateway_peer_config "$(cat -- "$target")" && [ "$(uname -s 2>/dev/null)" = "Linux" ]; then
-        rm -f -- /etc/sysctl.d/99-wg-gw.conf
-        if [ -L /etc/apparmor.d/force-complain/wg-quick ]; then
-            rm -f -- /etc/apparmor.d/force-complain/wg-quick
-            if command -v apparmor_parser >/dev/null 2>&1 && [ -f /etc/apparmor.d/wg-quick ]; then
-                apparmor_parser -r /etc/apparmor.d/wg-quick 2>/dev/null || true
-            fi
-        fi
-        if command -v sysctl >/dev/null 2>&1; then
-            sysctl --system >/dev/null 2>&1 || true
-        fi
-    fi
-
     disable_interface_autostart "$interface"
     rm -f -- "$target"
+    cleanup_apparmor_wg_quick
 
     echo -e "${GREEN}Interface '$interface' removed.${NC}"
-}
-
-is_gateway_peer_config() {
-    local config_text="$1"
-
-    grep -qi 'gateway peer\|gateway-peer\|99-wg-gw.conf' <<<"$config_text"
-}
-
-configure_gateway_forwarding() {
-    local ipv4_forward=""
-    local ipv6_forward=""
-
-    if [ "$(uname -s 2>/dev/null)" != "Linux" ]; then
-        echo -e "${ORANGE}Gateway forwarding settings are automatic only on Linux; configure IPv4/IPv6 forwarding in the OS manually.${NC}" >&2
-        return 0
-    fi
-
-    if [ -r /etc/os-release ]; then
-        . /etc/os-release
-        if [[ ${ID:-} == ubuntu || ${ID:-} == debian ]] && [ -f /etc/apparmor.d/wg-quick ]; then
-            mkdir -p /etc/apparmor.d/force-complain
-            ln -sf /etc/apparmor.d/wg-quick /etc/apparmor.d/force-complain/wg-quick
-            if command -v apparmor_parser >/dev/null 2>&1; then
-                apparmor_parser -r -C /etc/apparmor.d/wg-quick 2>/dev/null || true
-            fi
-        fi
-    fi
-
-    mkdir -p /etc/sysctl.d
-    printf 'net.ipv4.ip_forward=1\nnet.ipv6.conf.all.forwarding=1\n' > /etc/sysctl.d/99-wg-gw.conf
-
-    if command -v sysctl >/dev/null 2>&1; then
-        sysctl --system >/dev/null 2>&1 || {
-            sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
-            sysctl -w net.ipv6.conf.all.forwarding=1 >/dev/null 2>&1 || true
-        }
-    else
-        sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
-        sysctl -w net.ipv6.conf.all.forwarding=1 >/dev/null 2>&1 || true
-    fi
-
-    [ -r /proc/sys/net/ipv4/ip_forward ] && IFS= read -r ipv4_forward < /proc/sys/net/ipv4/ip_forward || true
-    [ -r /proc/sys/net/ipv6/conf/all/forwarding ] && IFS= read -r ipv6_forward < /proc/sys/net/ipv6/conf/all/forwarding || true
-
-    if [ "$ipv4_forward" = "1" ] && [ "$ipv6_forward" = "1" ]; then
-        echo -e "${GREEN}Gateway forwarding enabled in /etc/sysctl.d/99-wg-gw.conf.${NC}"
-    else
-        echo -e "${ORANGE}Gateway forwarding file was created, but runtime verification did not confirm both values.${NC}" >&2
-    fi
 }
 
 lowercase() {
     printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
 }
 
+LAST_START_ERROR=""
+
 start_interface() {
     local interface="$1"
     local target="$CONFIG_DIR/$interface.conf"
+    LAST_START_ERROR=""
 
     if command -v systemctl >/dev/null 2>&1; then
-        systemctl start "wg-quick@$interface" >/dev/null 2>&1
+        if ! LAST_START_ERROR=$(systemctl start "wg-quick@$interface" 2>&1); then
+            local journal_err
+            journal_err=$(journalctl -u "wg-quick@$interface" -n 10 --no-pager -o cat 2>/dev/null || true)
+            [ -n "$journal_err" ] && LAST_START_ERROR="$journal_err"
+            return 1
+        fi
     elif command -v rc-service >/dev/null 2>&1 && [ -f "/etc/init.d/wg-quick.$interface" ]; then
-        rc-service "wg-quick.$interface" start >/dev/null 2>&1
+        LAST_START_ERROR=$(rc-service "wg-quick.$interface" start 2>&1) || return 1
     else
-        wg-quick up "$target" >/dev/null 2>&1
+        LAST_START_ERROR=$(wg-quick up "$target" 2>&1) || return 1
     fi
 }
 
@@ -272,9 +406,8 @@ interface_running() {
     fi
 }
 
-if [ "$#" -eq 1 ] && [[ "$1" =~ ^[a-zA-Z0-9_-]+$ ]] && [[ "$1" != *'[Interface]'* ]] && [ ! -f "$1" ] && [ ! -e "$1" ]; then
-    INTERFACE_NAME="$1"
-    INTERFACE_NAME="${INTERFACE_NAME%.conf}"
+if [ "$#" -eq 1 ] && [ "$1" != "-" ] && [[ "$1" != *'[Interface]'* ]] && [ ! -e "$1" ] && [[ "${1%.conf}" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+    INTERFACE_NAME="${1%.conf}"
     if [[ ${#INTERFACE_NAME} -gt 15 ]]; then
         echo -e "${RED}Interface name is too long (maximum 15 characters).${NC}" >&2
         exit 1
@@ -286,10 +419,6 @@ if [ "$#" -eq 1 ] && [[ "$1" =~ ^[a-zA-Z0-9_-]+$ ]] && [[ "$1" != *'[Interface]'
         exit 1
     fi
 
-    if is_gateway_peer_config "$(cat -- "$TARGET")"; then
-        echo -e "${ORANGE}Gateway peer configuration detected.${NC}"
-    fi
-
     echo -e "${ORANGE}Interface '$INTERFACE_NAME' already exists: $TARGET${NC}"
     echo "Choose an action:"
     echo "  1) $(interface_running "$INTERFACE_NAME" && echo "Stop" || echo "Start") existing interface"
@@ -299,7 +428,7 @@ if [ "$#" -eq 1 ] && [[ "$1" =~ ^[a-zA-Z0-9_-]+$ ]] && [[ "$1" != *'[Interface]'
 
     ACTION=""
     until [[ ${ACTION} =~ ^[1-4]$ ]]; do
-        read -rp "Select an action [1-4]: " ACTION
+        prompt_read ACTION -rp "Select an action [1-4]: "
     done
 
     case "$ACTION" in
@@ -323,13 +452,12 @@ if [ "$#" -eq 1 ] && [[ "$1" =~ ^[a-zA-Z0-9_-]+$ ]] && [[ "$1" != *'[Interface]'
                 fi
                 echo -e "${GREEN}Interface '$INTERFACE_NAME' stopped.${NC}"
             else
-                if is_gateway_peer_config "$(cat -- "$TARGET")"; then
-                    configure_gateway_forwarding
-                fi
+                configure_apparmor_wg_quick
                 if start_interface "$INTERFACE_NAME"; then
                     echo -e "${GREEN}Interface '$INTERFACE_NAME' is running.${NC}"
                 else
                     echo -e "${RED}Could not start interface '$INTERFACE_NAME'.${NC}" >&2
+                    [ -n "$LAST_START_ERROR" ] && echo -e "${ORANGE}Details:${NC}\n$LAST_START_ERROR" >&2
                     exit 1
                 fi
             fi
@@ -370,20 +498,22 @@ else
     CONFIG_TEXT="$ARG"
 fi
 
-CONFIG_TEXT="${CONFIG_TEXT//\\n/$'\n'}"
+if [[ "$CONFIG_TEXT" != *$'\n'* ]]; then
+    CONFIG_TEXT="${CONFIG_TEXT//\\n/$'\n'}"
+fi
 
-if [[ ! "$CONFIG_TEXT" =~ ^[[:space:]]*\[Interface\] ]]; then
+if ! grep -Eq '^[[:space:]]*\[Interface\][[:space:]]*$' <<<"$CONFIG_TEXT"; then
     echo -e "${RED}Invalid config: it must contain an [Interface] section.${NC}" >&2
     exit 1
 fi
-if ! grep -Eq '^PrivateKey[[:space:]]*=' <<<"$CONFIG_TEXT"; then
+if ! grep -Eq '^[[:space:]]*PrivateKey[[:space:]]*=' <<<"$CONFIG_TEXT"; then
     echo -e "${RED}Invalid config: PrivateKey is missing.${NC}" >&2
     exit 1
 fi
-if ! grep -Eq '^Address[[:space:]]*=' <<<"$CONFIG_TEXT"; then
-    echo -e "${ORANGE}Warning: Address is missing from [Interface].${NC}" >&2
+if ! grep -Eq '^[[:space:]]*Address[[:space:]]*=' <<<"$CONFIG_TEXT"; then
+    echo -e "${ORANGE}Warning: Address is missing from [Interface] (tunnel may lack an IP address).${NC}" >&2
 fi
-if ! grep -Eq '^\[Peer\]' <<<"$CONFIG_TEXT"; then
+if ! grep -Eq '^[[:space:]]*\[Peer\][[:space:]]*$' <<<"$CONFIG_TEXT"; then
     echo -e "${ORANGE}Warning: [Peer] section is missing.${NC}" >&2
 fi
 
@@ -393,58 +523,67 @@ if [ "$#" -eq 1 ] && [ -f "$1" ]; then
     DEFAULT_NAME="${DEFAULT_NAME%.conf}"
 fi
 DEFAULT_NAME="${DEFAULT_NAME:0:15}"
+[[ "$DEFAULT_NAME" =~ ^[a-zA-Z0-9_-]+$ ]] || DEFAULT_NAME="wg0"
 
 INTERFACE=""
-until [[ ${INTERFACE} =~ ^[a-zA-Z0-9_-]+$ && ${#INTERFACE} -le 15 ]]; do
-    if [ "${BASH_VERSINFO[0]:-0}" -ge 4 ]; then
-        read -e -i "$DEFAULT_NAME" -rp "Interface name: " INTERFACE
-    else
-        read -rp "Interface name [$DEFAULT_NAME]: " INTERFACE
-    fi
-    INTERFACE="${INTERFACE:-$DEFAULT_NAME}"
-    if [[ ! ${INTERFACE} =~ ^[a-zA-Z0-9_-]+$ || ${#INTERFACE} -gt 15 ]]; then
-        echo -e "${ORANGE}Use 1–15 letters, digits, underscores or dashes.${NC}"
-    fi
-done
+if [ -n "$OPT_NAME" ]; then
+    INTERFACE="$OPT_NAME"
+else
+    until [[ ${INTERFACE} =~ ^[a-zA-Z0-9_-]+$ && ${#INTERFACE} -le 15 ]]; do
+        if [ "${BASH_VERSINFO[0]:-0}" -ge 4 ]; then
+            prompt_read INTERFACE -e -i "$DEFAULT_NAME" -rp "Interface name: "
+        else
+            prompt_read INTERFACE -rp "Interface name [$DEFAULT_NAME]: "
+        fi
+        INTERFACE="${INTERFACE:-$DEFAULT_NAME}"
+        if [[ ! ${INTERFACE} =~ ^[a-zA-Z0-9_-]+$ || ${#INTERFACE} -gt 15 ]]; then
+            echo -e "${ORANGE}Use 1–15 letters, digits, underscores or dashes.${NC}"
+        fi
+    done
+fi
 
 TARGET="$CONFIG_DIR/$INTERFACE.conf"
 BACKUP=""
 
 if [ -e "$TARGET" ]; then
-    echo -e "${ORANGE}Interface '$INTERFACE' already exists: $TARGET${NC}"
-    echo "Choose an action:"
-    echo "  1) Replace existing config"
-    echo "  2) Remove existing interface"
-    echo "  3) $(interface_autostart_enabled "$INTERFACE" && echo "Disable" || echo "Enable") automatic startup"
-    echo "  4) Cancel"
+    if [ "$OPT_FORCE" = true ]; then
+        echo -e "${ORANGE}Replacing existing config: $TARGET${NC}"
+    else
+        echo -e "${ORANGE}Interface '$INTERFACE' already exists: $TARGET${NC}"
+        echo "Choose an action:"
+        echo "  1) Replace existing config"
+        echo "  2) Remove existing interface"
+        echo "  3) $(interface_autostart_enabled "$INTERFACE" && echo "Disable" || echo "Enable") automatic startup"
+        echo "  4) Cancel"
 
-    ACTION=""
-    until [[ ${ACTION} =~ ^[1-4]$ ]]; do
-        read -rp "Select an action [1-4]: " ACTION
-    done
+        ACTION=""
+        until [[ ${ACTION} =~ ^[1-4]$ ]]; do
+            prompt_read ACTION -rp "Select an action [1-4]: "
+        done
 
-    case "$ACTION" in
-        2)
-            remove_interface "$INTERFACE"
-            exit 0
-            ;;
-        3)
-            if interface_autostart_enabled "$INTERFACE"; then
-                disable_interface_autostart "$INTERFACE"
-                echo -e "${GREEN}Automatic startup disabled for '$INTERFACE'.${NC}"
-            elif enable_interface_autostart "$INTERFACE"; then
-                echo -e "${GREEN}Automatic startup enabled for '$INTERFACE'.${NC}"
-            else
-                echo -e "${RED}Could not configure automatic startup for '$INTERFACE'.${NC}" >&2
-                exit 1
-            fi
-            exit 0
-            ;;
-        4)
-            echo "Action cancelled."
-            exit 0
-            ;;
-    esac
+        case "$ACTION" in
+            2)
+                remove_interface "$INTERFACE"
+                exit 0
+                ;;
+            3)
+                if interface_autostart_enabled "$INTERFACE"; then
+                    disable_interface_autostart "$INTERFACE"
+                    echo -e "${GREEN}Automatic startup disabled for '$INTERFACE'.${NC}"
+                elif enable_interface_autostart "$INTERFACE"; then
+                    echo -e "${GREEN}Automatic startup enabled for '$INTERFACE'.${NC}"
+                else
+                    echo -e "${RED}Could not configure automatic startup for '$INTERFACE'.${NC}" >&2
+                    exit 1
+                fi
+                exit 0
+                ;;
+            4)
+                echo "Action cancelled."
+                exit 0
+                ;;
+        esac
+    fi
 
     BACKUP="${TARGET}.bak.$(date +%Y%m%d%H%M%S)"
     cp -p -- "$TARGET" "$BACKUP" || exit 1
@@ -467,17 +606,21 @@ if ! mv -f -- "$TMP_CONFIG" "$TARGET"; then
     exit 1
 fi
 
-if is_gateway_peer_config "$CONFIG_TEXT"; then
-    echo -e "${ORANGE}Gateway peer configuration detected.${NC}"
-    configure_gateway_forwarding
+configure_apparmor_wg_quick
+
+if [ -n "$OPT_AUTOSTART" ]; then
+    AUTOSTART="$OPT_AUTOSTART"
+else
+    prompt_read AUTOSTART -rp "Enable automatic startup for this interface? [Y/n]: "
+    AUTOSTART="${AUTOSTART:-y}"
 fi
 
-read -rp "Enable automatic startup for this interface? [Y/n]: " AUTOSTART
-AUTOSTART="${AUTOSTART:-y}"
-
 STARTED=false
-if [ "$(lowercase "${AUTOSTART:-y}")" = y ]; then
+AUTOSTART_CONFIGURED=false
+
+if [[ "$(lowercase "${AUTOSTART:-y}")" == "y" || "$(lowercase "${AUTOSTART:-y}")" == "yes" ]]; then
     if enable_interface_autostart "$INTERFACE"; then
+        AUTOSTART_CONFIGURED=true
         echo -e "${GREEN}Automatic startup enabled for '$INTERFACE'.${NC}"
     else
         echo -e "${ORANGE}Could not enable automatic startup for '$INTERFACE' (unsupported init system).${NC}" >&2
@@ -485,21 +628,30 @@ if [ "$(lowercase "${AUTOSTART:-y}")" = y ]; then
     if start_interface "$INTERFACE"; then
         STARTED=true
     fi
-elif wg-quick up "$TARGET" >/dev/null 2>&1; then
-    STARTED=true
+else
+    if LAST_START_ERROR=$(wg-quick up "$TARGET" 2>&1); then
+        STARTED=true
+    fi
 fi
 
 if [ "$STARTED" = true ]; then
     echo -e "${GREEN}Interface '$INTERFACE' is running.${NC}"
 else
     wg-quick down "$TARGET" >/dev/null 2>&1 || true
+    if [ "$AUTOSTART_CONFIGURED" = true ]; then
+        disable_interface_autostart "$INTERFACE"
+    fi
     if [ -n "$BACKUP" ] && [ -f "$BACKUP" ]; then
         cp -p -- "$BACKUP" "$TARGET" || true
         echo -e "${ORANGE}Restored the previous config at $TARGET.${NC}" >&2
     else
         rm -f -- "$TARGET"
     fi
+    cleanup_apparmor_wg_quick
     echo -e "${RED}Could not start '$INTERFACE'.${NC}" >&2
+    if [ -n "$LAST_START_ERROR" ]; then
+        echo -e "${ORANGE}Error details:${NC}\n$LAST_START_ERROR" >&2
+    fi
     exit 1
 fi
 

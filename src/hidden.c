@@ -72,10 +72,12 @@ size_t prepare_skb_hidden(struct sk_buff *skb, struct wg_device *wg)
 {
     int type;
     u8 hlen = 0;
-    struct quic_like *quic = (struct quic_like *)(skb->data);
+    struct quic_like *quic;
 
-    if (unlikely(!pskb_may_pull(skb, 32)))
+    if (unlikely(!pskb_may_pull(skb, sizeof(struct quic_like))))
         return ERROR_HIDDEN_LEN;
+
+    quic = (struct quic_like *)(skb->data);
 
     xor_head(quic, wg->static_identity.static_public);
 
@@ -101,31 +103,34 @@ size_t prepare_skb_hidden(struct sk_buff *skb, struct wg_device *wg)
 
         skb_pull(skb, hlen);
 
-        switch (type) {
-            case MESSAGE_HANDSHAKE_INITIATION:
-                if (unlikely(!pskb_may_pull(skb, sizeof(struct message_handshake_initiation))))
-                    return ERROR_HIDDEN_LEN;
-                xor_init(skb->data, (u32 *)wg->static_identity.static_public);
-                break;
+        if (likely(type == 0))
+        {
+            if (unlikely(!pskb_may_pull(skb, sizeof(struct message_data))))
+                return ERROR_HIDDEN_LEN;
+            xor_data(skb->data, (u32 *)wg->static_identity.static_public);
+            type = MESSAGE_DATA;
+        }
+        else
+        {
+            switch (type) {
+                case MESSAGE_HANDSHAKE_INITIATION:
+                    if (unlikely(!pskb_may_pull(skb, sizeof(struct message_handshake_initiation))))
+                        return ERROR_HIDDEN_LEN;
+                    xor_init(skb->data, (u32 *)wg->static_identity.static_public);
+                    break;
 
-            case MESSAGE_HANDSHAKE_RESPONSE:
-                if (unlikely(!pskb_may_pull(skb, sizeof(struct message_handshake_response))))
-                    return ERROR_HIDDEN_LEN;
-                xor_resp(skb->data, (u32 *)wg->static_identity.static_public);
-                break;
+                case MESSAGE_HANDSHAKE_RESPONSE:
+                    if (unlikely(!pskb_may_pull(skb, sizeof(struct message_handshake_response))))
+                        return ERROR_HIDDEN_LEN;
+                    xor_resp(skb->data, (u32 *)wg->static_identity.static_public);
+                    break;
 
-            case MESSAGE_HANDSHAKE_COOKIE:
-                if (unlikely(!pskb_may_pull(skb, sizeof(struct message_handshake_cookie))))
-                    return ERROR_HIDDEN_LEN;
-                xor_cook(skb->data, (u32 *)wg->static_identity.static_public);
-                break;
-            
-            case 0:
-                if (unlikely(!pskb_may_pull(skb, sizeof(struct message_data))))
-                    return ERROR_HIDDEN_LEN;
-                xor_data(skb->data, (u32 *)wg->static_identity.static_public);
-                type = MESSAGE_DATA;
-                break;
+                case MESSAGE_HANDSHAKE_COOKIE:
+                    if (unlikely(!pskb_may_pull(skb, sizeof(struct message_handshake_cookie))))
+                        return ERROR_HIDDEN_LEN;
+                    xor_cook(skb->data, (u32 *)wg->static_identity.static_public);
+                    break;
+            }
         }
     }
 
